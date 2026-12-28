@@ -151,8 +151,10 @@ services:
       AUTH_URL: http://auth:7475
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      KAFKA_SERVERS: kafka:9092
     depends_on:
       discovery: {condition: service_started} # so it stops last, after the others unregister
+      kafka: {condition: service_healthy}
       redis: {condition: service_healthy}
 
   socket:

@@ -56,7 +56,9 @@ async function stomp(browser) {
   ws.onopen = () => send('CONNECT', { 'accept-version': '1.2', host: 'localhost', 'heart-beat': '0,0' });
   await until(() => closed || frames.some(f => f.startsWith('CONNECTED')), 'WebSocket connection');
   return { frames, send, refused: closed, close: () => ws.close(),
-    offers: () => frames.filter(f => f.startsWith('MESSAGE')).map(f => JSON.parse(f.slice(f.indexOf('\n\n') + 2).replace(/\0[\s\S]*$/, ''))) };
+    subscribe: (...queues) => queues.forEach(q => send('SUBSCRIBE', { id: q, destination: `/user/queue/${q}` })),
+    say: (destination, body) => send('SEND', { destination: `/app/${destination}`, 'content-type': 'application/json' }, JSON.stringify(body)),
+    got: queue => frames.filter(f => f.startsWith('MESSAGE') && f.includes(`destination:/user/queue/${queue}\n`)).map(f => JSON.parse(f.slice(f.indexOf('\n\n') + 2).replace(/\0[\s\S]*$/, ''))) };
 }
 
 const totp = (secret, step = Math.floor(Date.now() / 30000)) => {
@@ -81,7 +83,8 @@ async function staff(role) {
   return b;
 }
 
-const rider = new Browser('rider'), stranger = new Browser('rider'), driver = new Browser('driver'), driver2 = new Browser('driver'), pending = new Browser('driver');
+let driver = new Browser('driver'), driver2 = new Browser('driver'); // after the ride, "driver" is the one who got it
+const rider = new Browser('rider'), stranger = new Browser('rider'), pending = new Browser('driver');
 const nobody = new Browser('rider');
 let ops, finance, support, bookingId, reviewId;
 const point = { latitude: 10 + (run % 60000) / 1000, longitude: 20 + (run % 90000) / 1000 }; // away from drivers of earlier runs
@@ -135,30 +138,57 @@ await check('drivers add a licence and car, and staff approve them', async () =>
   for (const d of [driver, driver2]) expect((await ops.send('PUT', `/api/v1/drivers/${d.id}/approval`, { status: 'APPROVED' })).json?.approvalStatus === 'APPROVED', 'approval');
   return { approved: 2, pending: 1 };
 });
-await check('book, offer over WebSocket, one declines, an unapproved driver fails, another gets it', async () => {
-  const sockets = {};
-  for (const [name, d] of Object.entries({ driver, driver2, pending })) {
-    expect((await d.send('POST', '/api/location/drivers', point)).status === 201, 'location');
-    sockets[name] = await stomp(d); expect(!sockets[name].refused, 'socket refused');
-    sockets[name].send('SUBSCRIBE', { id: 's1', destination: '/user/queue/ride-offers' });
-  }
-  try {
-    await sleep(500);
-    const b = await rider.send('POST', '/api/v1/booking', trip); expect(b.status === 201 && b.json.riderId === rider.id, `booking ${b.status} ${b.text}`); bookingId = b.json.bookingId;
-    for (const s of Object.values(sockets)) await until(() => s.offers().some(o => o.bookingId === bookingId), 'ride offer');
-    expect(JSON.stringify(sockets.driver.offers()[0]) === `{"bookingId":${bookingId}}`, 'the offer says too much');
-    const answer = (name, response) => sockets[name].send('SEND', { destination: '/app/rideResponse', 'content-type': 'application/json' }, JSON.stringify({ response, bookingId }));
-    const booking = async () => (await rider.send('GET', `/api/v1/booking/${bookingId}`)).json;
-    answer('driver2', false); answer('pending', true); await sleep(1500);
-    expect((await booking()).driverId === null, 'the wrong driver was assigned');
-    answer('driver', true);
-    const done = await until(async () => { const v = await booking(); return v.driverId && v; }, 'driver assignment');
-    expect(done.driverId === driver.id && done.bookingStatus === 'SCHEDULED', JSON.stringify(done)); return { final: done.bookingStatus };
-  } finally { Object.values(sockets).forEach(s => s.close()); }
+let lonely; // a ride where no driver is near, checked at the end because it takes 45 seconds
+const live = {};
+await check('approved drivers go online', async () => {
+  lonely = (await stranger.send('POST', '/api/v1/booking', { startLocation: { latitude: -50, longitude: -140 }, endLocation: { latitude: -50.1, longitude: -140 } })).json.bookingId;
+  for (const d of [driver, driver2]) await until(async () => (await d.send('PUT', '/api/location/drivers/me/online', point)).status === 204, 'going online');
+  const refused = await pending.send('PUT', '/api/location/drivers/me/online', point); expect(refused.status === 403, `unapproved driver ${refused.status}`);
+  for (const [name, b] of Object.entries({ rider, driver, driver2, pending })) { live[name] = await stomp(b); expect(!live[name].refused, `${name} was refused`); }
+  for (const d of ['driver', 'driver2', 'pending']) live[d].subscribe('ride-offers', 'ride-status');
+  live.rider.subscribe('ride-status', 'driver-location'); await sleep(500); return { online: 2, unapproved: 403 };
+});
+await check('two drivers accept at the same moment: one gets the ride, the other is told', async () => {
+  const b = await rider.send('POST', '/api/v1/booking', { ...trip, carType: 'SUV' });
+  expect(b.status === 201 && b.json.bookingStatus === 'REQUESTED', `booking ${b.status} ${b.text}`); bookingId = b.json.bookingId;
+  const both = ['driver', 'driver2'], offers = d => live[d].got('ride-offers').filter(o => o.bookingId === bookingId);
+  for (const d of both) await until(() => offers(d).some(o => o.open), 'ride offer');
+  expect(Object.keys(offers('driver')[0]).sort().join() === 'bookingId,expiresAt,open,pickup', 'the offer says too much');
+  live.pending.say('rideResponse', { response: true, bookingId }); // was not asked
+  const start = Date.now(); for (const d of both) live[d].say('rideResponse', { response: true, bookingId });
+  const status = who => live[who].got('ride-status').filter(m => m.bookingId === bookingId && m.status === 'DRIVER_ASSIGNED');
+  const seen = await until(() => status('rider')[0], 'live status for the rider'), ms = Date.now() - start;
+  const winner = both.find(d => { const x = d === 'driver' ? driver : driver2; return x.id === seen.driverId; }), loser = both.find(d => d !== winner);
+  expect(winner, `assigned to ${seen.driverId}`);
+  await until(() => status(winner).length && offers(loser).some(o => !o.open), 'news for both drivers'); await sleep(500);
+  expect(status('rider').length === 1 && status(loser).length === 0 && offers(winner).every(o => o.open), 'more than one winner');
+  if (winner === 'driver2') { [driver, driver2] = [driver2, driver]; [live.driver, live.driver2] = [live.driver2, live.driver]; }
+  return { riderToldAfterMs: ms };
+});
+await check('the rider sees the car move, live', async () => {
+  const next = { latitude: point.latitude + 0.001, longitude: point.longitude }; live.driver.say('position', next); live.driver2.say('position', point);
+  const m = await until(() => live.rider.got('driver-location')[0], 'position'); await sleep(300);
+  expect(m.bookingId === bookingId && m.position.latitude === next.latitude && live.rider.got('driver-location').length === 1, JSON.stringify(m)); return 'moved';
+});
+await check('a busy driver gets no offers', async () => {
+  const other = (await stranger.send('POST', '/api/v1/booking', trip)).json.bookingId, has = d => live[d].got('ride-offers').some(o => o.bookingId === other);
+  await until(() => has('driver2'), 'offer for the free driver'); await sleep(500); expect(!has('driver'), 'the busy driver was asked');
+  const c = await stranger.send('PUT', `/api/v1/booking/${other}/status`, { status: 'CANCELLED' }); expect(c.status === 200, `cancel ${c.status} ${c.text}`);
+  await until(() => live.driver2.got('ride-offers').some(o => o.bookingId === other && !o.open), 'closed offer'); return 'only the free one';
+});
+await check('after a reconnect the rider loads the ride, then follows it live to the end', async () => {
+  live.rider.close(); expect((await driver.send('PUT', `/api/v1/booking/${bookingId}/status`, { status: 'CAB_ARRIVED' })).status === 200, 'arrived'); // the rider misses this
+  const again = await stomp(rider); again.subscribe('ride-status'); await sleep(500);
+  const now = (await rider.send('GET', '/api/v1/booking/current')).json; expect(now.bookingId === bookingId && now.bookingStatus === 'CAB_ARRIVED' && now.revision === 3, JSON.stringify(now));
+  expect((await driver.send('PUT', `/api/v1/booking/${bookingId}/status`, { status: 'COMPLETED' })).status === 409, 'skipped a step');
+  for (const status of ['IN_RIDE', 'COMPLETED']) expect((await driver.send('PUT', `/api/v1/booking/${bookingId}/status`, { status })).status === 200, status);
+  const seen = await until(() => { const m = again.got('ride-status').map(x => `${x.status} ${x.revision}`); return m.length >= 2 && m; }, 'live statuses');
+  expect(seen.join() === 'IN_RIDE 4,COMPLETED 5', seen.join()); expect((await rider.send('GET', '/api/v1/booking/current')).status === 204, 'still open');
+  again.close(); return seen;
 });
 await check('WebSocket needs a token, and riders cannot listen to offers', async () => {
   expect((await stomp(new Browser('driver'))).refused, 'connected without a token');
-  const s = await stomp(rider); s.send('SUBSCRIBE', { id: '1', destination: '/user/queue/ride-offers' });
+  const s = await stomp(rider); s.subscribe('ride-offers');
   await until(() => s.frames.some(f => f.startsWith('ERROR')), 'refusal'); s.close(); return 'refused';
 });
 await check('create and read review', async () => {
@@ -179,13 +209,13 @@ await check('role by endpoint matrix', async () => {
     ['PUT', `/api/v1/drivers/${driver.id}/approval`, approve, [401, 403, 403, 403, 403, 403, 200, 403]],
     ['GET', `/api/v1/booking/${bookingId}`, null, [401, 200, 404, 200, 404, 200, 200, 200]],
     ['POST', '/api/v1/booking', trip, [401, 201, 201, 403, 403, 403, 403, 403]],
-    ['PUT', `/api/v1/booking/${bookingId}/driver`, { driverId: driver.id }, [401, 403, 403, 403, 403, 403, 403, 403]],
+    ['PUT', `/api/v1/booking/${bookingId}/status`, { status: 'COMPLETED' }, [401, 409, 404, 409, 404, 403, 403, 403]],
     ['GET', '/api/v1/reviews', null, [401, 200, 200, 403, 403, 403, 200, 403]],
     ['GET', `/api/v1/reviews/${reviewId}`, null, [401, 200, 404, 403, 403, 403, 200, 403]],
     ['PUT', `/api/v1/reviews/${reviewId}`, review, [401, 200, 404, 403, 403, 403, 403, 403]],
     ['POST', '/api/v1/reviews', { ...review, bookingId }, [401, 409, 422, 403, 403, 403, 403, 403]],
-    ['POST', '/api/location/drivers', point, [401, 404, 404, 201, 201, 404, 404, 404]],
-    ['POST', '/api/location/nearby/drivers', point, [401, 404, 404, 404, 404, 404, 404, 404]],
+    ['PUT', '/api/location/drivers/me/online', point, [401, 404, 404, 204, 204, 404, 404, 404]],
+    ['PUT', '/api/location/drivers/me/position', point, [401, 404, 404, 204, 204, 404, 404, 404]],
     ['POST', '/internal/token', {}, [401, 404, 404, 404, 404, 404, 404, 404]],
   ];
   const wrong = [];
@@ -203,7 +233,7 @@ await check('changes from another site are refused', async () => {
 });
 await check('services refuse calls that skip the gateway', async () => {
   const seen = {};
-  for (const [name, port, path] of [['auth', 7475, '/api/v1/auth/me'], ['entity', 7476, '/api/v1/riders/1'], ['booking', 8001, '/api/v1/booking/1'], ['review', 7474, '/api/v1/reviews'], ['location', 7777, '/api/location/nearby/drivers'], ['socket', socketPort, '/ws']]) {
+  for (const [name, port, path] of [['auth', 7475, '/api/v1/auth/me'], ['entity', 7476, '/api/v1/riders/1'], ['booking', 8001, '/api/v1/booking/1'], ['review', 7474, '/api/v1/reviews'], ['location', 7777, '/api/location/drivers/me/online'], ['socket', socketPort, '/ws']]) {
     seen[name] = await fetch(`http://localhost:${port}${path}`).then(r => r.status, () => 'unreachable');
     expect([401, 'unreachable'].includes(seen[name]), `${name}: ${seen[name]}`);
   }
@@ -223,6 +253,12 @@ await check('errors use ProblemDetail', async () => {
   const r = await driver.send('GET', '/api/v1/booking/999999999');
   expect(r.status === 404 && r.headers.get('content-type').includes('problem+json'), `status ${r.status}`); return { status: r.status };
 });
+await check('no driver near: the rider is told after three attempts', async () => {
+  const b = await until(async () => { const r = await ops.send('GET', `/api/v1/booking/${lonely}`); return r.json?.bookingStatus === 'NO_DRIVER_FOUND' && r.json; }, 'the end of the search', 50000);
+  return b.bookingStatus;
+});
+Object.values(live).forEach(s => s.close());
+for (const d of [driver, driver2]) await d.send('DELETE', '/api/location/drivers/me/online');
 if (staffIds.length) sql(`delete from user_role where user_id in (${staffIds.map(Number).join()}); update user_session set revoked_at = utc_timestamp(6) where user_id in (${staffIds.map(Number).join()});`);
 
 const out = process.argv.indexOf('--json');

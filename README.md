@@ -9,12 +9,12 @@ A ride-hailing backend built from Spring Boot microservices, with three React we
 | `UberGateway` | [UberGateway-Springboot](https://github.com/vdroid1331/UberGateway-Springboot) | 8080 | The only way in: cookies, CSRF, routing |
 | `Uber-auth-service` | [Uber-auth-service](https://github.com/vdroid1331/Uber-auth-service) | 7475 | Accounts, sign-in, tokens, roles |
 | `UberProject-EntityService` | [UberProject-EntityService](https://github.com/vdroid1331/UberProject-EntityService) | 7476 | Rider and driver profiles |
-| `UberProject-BookingService` | [UberProject-BookingService](https://github.com/vdroid1331/UberProject-BookingService) | 8001 | Rides |
-| `UberProject-LocationService` | [UberProject-LocationService](https://github.com/vdroid1331/UberProject-LocationService) | 7777 | Driver positions, nearby search |
-| `UberSocketServer` | [SocketServer-SpringBoot](https://github.com/vdroid1331/SocketServer-SpringBoot) | 3002 | Ride offers over WebSocket |
+| `UberProject-BookingService` | [UberProject-BookingService](https://github.com/vdroid1331/UberProject-BookingService) | 8001 | Rides, and finding a driver for them |
+| `UberProject-LocationService` | [UberProject-LocationService](https://github.com/vdroid1331/UberProject-LocationService) | 7777 | Driver positions, who is available, nearby search |
+| `UberSocketServer` | [SocketServer-SpringBoot](https://github.com/vdroid1331/SocketServer-SpringBoot) | 3002 | Live updates over WebSocket |
 | `Uber-review-service` | [Uber-review-service](https://github.com/vdroid1331/Uber-review-service) | 7474 | Reviews |
 | `UberServiceDiscovery` | [UberServiceDiscovery](https://github.com/vdroid1331/UberServiceDiscovery) | 8761 | Eureka |
-| `UberCommon` | [UberSpringboot-Common](https://github.com/vdroid1331/UberSpringboot-Common) | | Shared request types, security, service clients |
+| `UberCommon` | [UberSpringboot-Common](https://github.com/vdroid1331/UberSpringboot-Common) | | Shared events and request types, security, service clients, Kafka support |
 | `frontend` | [uber-springboot-frontend](https://github.com/vdroid1331/uber-springboot-frontend) | 5173 to 5175 | Rider, driver and admin apps |
 
 The folder names matter: the scripts and builds expect them.
@@ -25,13 +25,50 @@ The folder names matter: the scripts and builds expect them.
 flowchart LR
   apps[Web apps] --> gateway[Gateway]
   gateway --> auth[Auth] & entity[Entity] & booking[Booking] & location[Location] & socket[Socket] & review[Review]
-  auth -- user.registered --> kafka[(Kafka)] --> entity
-  booking --> entity & location & socket
-  socket --> booking
+  auth & entity & booking & location & socket <--> kafka[(Kafka)]
+  booking & location --> entity
   review --> booking
 ```
 
+### How a ride finds its driver
+
+```mermaid
+sequenceDiagram
+  actor Rider
+  actor Drivers
+  Rider->>Booking: POST /booking
+  Booking->>Location: ride.requested
+  Location->>Booking: ride.candidates (nearest available drivers)
+  Booking->>Socket: ride.offers
+  Socket->>Drivers: offer
+  Drivers->>Socket: accept
+  Socket->>Booking: ride.accepted
+  Note over Booking: one conditional update: the first driver wins
+  Booking->>Socket: ride.status, and ride.offers for the others (closed)
+  Socket->>Rider: DRIVER_ASSIGNED
+  Socket->>Drivers: assigned, or offer gone
+```
+
+If nobody accepts within 15 seconds, booking asks again with a wider radius (5, 10, then 15 km). After that the ride ends as `NO_DRIVER_FOUND`.
+
+| Topic | Key | From | To |
+|---|---|---|---|
+| `user.registered` | user | auth | entity |
+| `driver.profile` | driver | entity | location |
+| `driver.position` | driver | socket | location |
+| `driver.location` | driver | location | socket |
+| `ride.requested` | booking | booking | location |
+| `ride.candidates` | booking | location | booking |
+| `ride.offers` | booking | booking | socket |
+| `ride.accepted`, `ride.declined` | booking | socket | booking |
+| `ride.status` | booking | booking | socket, location |
+
+A message that cannot be handled goes to the same topic with `.dlt` at the end.
+
+### Rules
+
 - Each service has its own MySQL database. Records of other services are referenced by ID only.
+- Changes travel as Kafka events. They are saved in the same transaction as the change (outbox), so a crash or a Kafka outage does not lose them, and consumers skip events they have handled before.
 - Services find each other through Eureka and call each other with short-lived service tokens.
 - Every service checks tokens and permissions itself, so skipping the gateway gains nothing.
 
@@ -50,7 +87,7 @@ To get an admin account, set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `infra/.env`.
 
 ```bash
 scripts/start-all.sh            # builds and starts everything; --docker runs the services in containers
-node scripts/smoke-test.mjs     # signup, approval, a ride and a review, then every role against every endpoint
+node scripts/smoke-test.mjs     # signup, approval, a full ride and a review, then every role against every endpoint
 scripts/stop-all.sh             # database contents are kept
 ```
 

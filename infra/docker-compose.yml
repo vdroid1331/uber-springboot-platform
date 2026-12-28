@@ -5,6 +5,7 @@ name: uber-infra
 
 x-service: &service
   profiles: [app]
+  stop_grace_period: 30s
   mem_limit: 512m
 
 services:
@@ -61,6 +62,23 @@ services:
     ports: ["127.0.0.1:1025:1025", "127.0.0.1:8025:8025"]
     mem_limit: 128m
 
+  # Driver documents. Any S3-compatible storage works.
+  storage:
+    image: chrislusf/seaweedfs:4.59
+    stop_grace_period: 30s
+    command: server -s3 -dir=/data -ip.bind=0.0.0.0 -volume.max=50 -master.volumeSizeLimitMB=128 -master.telemetry=false
+    ports: ["127.0.0.1:${STORAGE_PORT:-8333}:8333"]
+    environment:
+      AWS_ACCESS_KEY_ID: ${STORAGE_ACCESS_KEY:?Run scripts/create-secrets.sh}
+      AWS_SECRET_ACCESS_KEY: ${STORAGE_SECRET_KEY:?Run scripts/create-secrets.sh}
+    volumes: ["storage-data:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8333"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 384m
+
   discovery:
     <<: *service
     build: {context: ../UberServiceDiscovery, dockerfile: ../infra/service.Dockerfile}
@@ -93,10 +111,14 @@ services:
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      STORAGE_URL: http://storage:8333
+      STORAGE_ACCESS_KEY: ${STORAGE_ACCESS_KEY}
+      STORAGE_SECRET_KEY: ${STORAGE_SECRET_KEY}
     depends_on:
       discovery: {condition: service_started} # so it stops last, after the others unregister
       mysql: {condition: service_healthy}
       kafka: {condition: service_healthy}
+      storage: {condition: service_healthy}
 
   auth:
     <<: *service
@@ -141,6 +163,24 @@ services:
       mysql: {condition: service_healthy}
       kafka: {condition: service_healthy}
 
+  payment:
+    <<: *service
+    build: {context: ../UberProject-PaymentService, dockerfile: ../infra/service.Dockerfile}
+    environment:
+      PORT: 7478
+      EUREKA_URL: http://discovery:8761/eureka
+      SERVICE_SECRET: ${SERVICE_SECRET:?Run scripts/create-secrets.sh}
+      AUTH_URL: http://auth:7475
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      KAFKA_SERVERS: kafka:9092
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?Run scripts/create-secrets.sh}
+    depends_on:
+      discovery: {condition: service_started} # so it stops last, after the others unregister
+      mysql: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+
   location:
     <<: *service
     build: {context: ../UberProject-LocationService, dockerfile: ../infra/service.Dockerfile}
@@ -152,6 +192,7 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
       KAFKA_SERVERS: kafka:9092
+      OSRM_URL: ${OSRM_URL-https://router.project-osrm.org}
     depends_on:
       discovery: {condition: service_started} # so it stops last, after the others unregister
       kafka: {condition: service_healthy}
@@ -181,9 +222,12 @@ services:
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      KAFKA_SERVERS: kafka:9092
     depends_on:
       discovery: {condition: service_started} # so it stops last, after the others unregister
       mysql: {condition: service_healthy}
+      kafka: {condition: service_healthy}
 
 volumes:
   mysql-data:
+  storage-data:

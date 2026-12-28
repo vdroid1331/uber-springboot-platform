@@ -8,11 +8,12 @@ A ride-hailing backend built from Spring Boot microservices, with three React we
 |---|---|---|---|
 | `UberGateway` | [UberGateway-Springboot](https://github.com/vdroid1331/UberGateway-Springboot) | 8080 | The only way in: cookies, CSRF, routing |
 | `Uber-auth-service` | [Uber-auth-service](https://github.com/vdroid1331/Uber-auth-service) | 7475 | Accounts, sign-in, tokens, roles |
-| `UberProject-EntityService` | [UberProject-EntityService](https://github.com/vdroid1331/UberProject-EntityService) | 7476 | Rider and driver profiles |
-| `UberProject-BookingService` | [UberProject-BookingService](https://github.com/vdroid1331/UberProject-BookingService) | 8001 | Rides, and finding a driver for them |
-| `UberProject-LocationService` | [UberProject-LocationService](https://github.com/vdroid1331/UberProject-LocationService) | 7777 | Driver positions, who is available, nearby search |
+| `UberProject-EntityService` | [UberProject-EntityService](https://github.com/vdroid1331/UberProject-EntityService) | 7476 | Rider and driver profiles, driver documents, saved places |
+| `UberProject-BookingService` | [UberProject-BookingService](https://github.com/vdroid1331/UberProject-BookingService) | 8001 | Fares, rides, and finding a driver for them |
+| `UberProject-PaymentService` | [UberPaymentService-SpringBoot](https://github.com/vdroid1331/UberPaymentService-SpringBoot) | 7478 | Payments (mock provider), refunds, ledger, earnings |
+| `UberProject-LocationService` | [UberProject-LocationService](https://github.com/vdroid1331/UberProject-LocationService) | 7777 | Driver positions, who is available, nearby search, routes |
 | `UberSocketServer` | [SocketServer-SpringBoot](https://github.com/vdroid1331/SocketServer-SpringBoot) | 3002 | Live updates over WebSocket |
-| `Uber-review-service` | [Uber-review-service](https://github.com/vdroid1331/Uber-review-service) | 7474 | Reviews |
+| `Uber-review-service` | [Uber-review-service](https://github.com/vdroid1331/Uber-review-service) | 7474 | Two-way ratings and reviews |
 | `UberServiceDiscovery` | [UberServiceDiscovery](https://github.com/vdroid1331/UberServiceDiscovery) | 8761 | Eureka |
 | `UberCommon` | [UberSpringboot-Common](https://github.com/vdroid1331/UberSpringboot-Common) | | Shared events and request types, security, service clients, Kafka support |
 | `frontend` | [uber-springboot-frontend](https://github.com/vdroid1331/uber-springboot-frontend) | 5173 to 5175 | Rider, driver and admin apps |
@@ -24,9 +25,11 @@ The folder names matter: the scripts and builds expect them.
 ```mermaid
 flowchart LR
   apps[Web apps] --> gateway[Gateway]
-  gateway --> auth[Auth] & entity[Entity] & booking[Booking] & location[Location] & socket[Socket] & review[Review]
-  auth & entity & booking & location & socket <--> kafka[(Kafka)]
+  gateway --> auth[Auth] & entity[Entity] & booking[Booking] & payment[Payment] & location[Location] & socket[Socket] & review[Review]
+  auth & entity & booking & payment & location & socket & review <--> kafka[(Kafka)]
   booking & location --> entity
+  booking --> location
+  entity --> storage[(Document storage)]
   review --> booking
 ```
 
@@ -62,8 +65,20 @@ If nobody accepts within 15 seconds, booking asks again with a wider radius (5, 
 | `ride.offers` | booking | booking | socket |
 | `ride.accepted`, `ride.declined` | booking | socket | booking |
 | `ride.status` | booking | booking | socket, location |
+| `payment.requested` | booking | booking | payment |
+| `payment.status` | booking | payment | booking, socket |
+| `rating.changed` | person | review | entity |
 
 A message that cannot be handled goes to the same topic with `.dlt` at the end.
+
+### From the ride to the money
+
+1. The rider asks for prices. Booking gets the route from location and saves one quote per car type.
+2. The rider books with a quote. The driver needs the rider's 4-digit code to start.
+3. When the ride is complete, payment receives the amount from booking, and the rider pays online or in cash.
+4. The payment is split between driver and platform in a double-entry ledger, and both sides can rate each other.
+
+Payments use a mock provider: no real money and no card details.
 
 ### Rules
 
@@ -87,7 +102,7 @@ To get an admin account, set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `infra/.env`.
 
 ```bash
 scripts/start-all.sh            # builds and starts everything; --docker runs the services in containers
-node scripts/smoke-test.mjs     # signup, approval, a full ride and a review, then every role against every endpoint
+node scripts/smoke-test.mjs     # signup, approval, a full ride, payment, refund and ratings, then every role against every endpoint
 scripts/stop-all.sh             # database contents are kept
 ```
 
@@ -96,5 +111,7 @@ scripts/stop-all.sh             # database contents are kept
 | http://localhost:8080 | Gateway |
 | http://localhost:8761 | Eureka dashboard |
 | http://localhost:8025 | Test mailbox. Every email and phone code arrives here |
+
+Routes come from the public OSRM demo server, which receives the coordinates of test rides. Set `OSRM_URL` in `infra/.env` to your own server, or to nothing to estimate without a map.
 
 If another program uses port 3002, set `SOCKET_PORT` in `infra/.env`.

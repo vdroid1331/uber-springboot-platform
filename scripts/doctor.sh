@@ -21,7 +21,7 @@ echo "Settings (infra/.env)"
 val() { sed -n "s/^$1=//p" infra/.env 2>/dev/null | head -1; }
 if [ -f infra/.env ]; then
   [ -n "$(val MYSQL_ROOT_PASSWORD)" ] && ok "MYSQL_ROOT_PASSWORD" || fail "MYSQL_ROOT_PASSWORD is empty" "Set it in infra/.env"
-  for k in JWT_PRIVATE_KEY SERVICE_SECRET DATA_KEY; do
+  for k in JWT_PRIVATE_KEY SERVICE_SECRET DATA_KEY STORAGE_ACCESS_KEY STORAGE_SECRET_KEY PAYMENT_WEBHOOK_SECRET; do
     [ -n "$(val $k)" ] && ok "$k" || fail "$k is empty" "scripts/create-secrets.sh"
   done
   a=$(val ADMIN_PASSWORD); if [ -z "$(val ADMIN_EMAIL)" ] || [ -z "$a" ]; then
@@ -33,13 +33,13 @@ else
 fi
 
 echo "Containers"
-for c in mysql redis kafka mailpit; do
+for c in mysql redis kafka mailpit storage; do
   h=$(docker inspect -f '{{if and .State.Running .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "uber-infra-$c-1" 2>/dev/null)
   [[ $h == healthy || $h == running ]] && ok "$c" || fail "$c is ${h:-not running}" "docker compose -f infra/docker-compose.yml up -d --wait"
 done
 
 echo "Services"
-socket=$(val SOCKET_PORT); for s in gateway:8080 discovery:8761 location:7777 "socket:${socket:-3002}" auth:7475 entity:7476 booking:8001 review:7474; do
+socket=$(val SOCKET_PORT); for s in gateway:8080 discovery:8761 location:7777 "socket:${socket:-3002}" auth:7475 entity:7476 booking:8001 payment:7478 review:7474; do
   { nc -z localhost "${s#*:}" || docker ps --format '{{.Names}}' | grep -qx "uber-infra-${s%:*}-1"; } 2>/dev/null && ok "${s%:*} is up on ${s#*:}" || warn "${s%:*} is not running" "scripts/start-all.sh"
 done
 

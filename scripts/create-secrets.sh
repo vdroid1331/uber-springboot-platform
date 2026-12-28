@@ -14,5 +14,8 @@ add() { # name, command
 add MYSQL_ROOT_PASSWORD "openssl rand -hex 24"
 add SERVICE_SECRET "openssl rand -hex 32"
 add DATA_KEY "openssl rand -hex 32"
+add STORAGE_ACCESS_KEY "openssl rand -hex 10"
+add STORAGE_SECRET_KEY "openssl rand -hex 32"
+add PAYMENT_WEBHOOK_SECRET "openssl rand -hex 32"
 add JWT_PRIVATE_KEY "openssl genrsa 2048 2>/dev/null | openssl pkcs8 -topk8 -nocrypt -outform DER | base64 | tr -d '\\n'"
 echo "infra/.env is complete"

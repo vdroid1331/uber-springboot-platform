@@ -1,4 +1,4 @@
-# This repo holds infra/, scripts/ and the plan.
+# This repo holds infra/ and scripts/.
 # Each service and the frontend have their own Git repo.
 /Uber*/
 /frontend/
@@ -7,3 +7,10 @@
 .run/
 .idea/
 .DS_Store
+.env.*
+!.env.example
+*.log
+.vscode/
+
+# Private notes
+/IMPLEMENTATION_PLAN.md

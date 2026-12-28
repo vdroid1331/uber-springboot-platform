@@ -6,7 +6,6 @@ name: uber-infra
 x-service: &service
   profiles: [app]
   mem_limit: 512m
-  restart: on-failure
 
 services:
   mysql:
@@ -81,6 +80,7 @@ services:
       MYSQL_PORT: 3306
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
     depends_on:
+      discovery: {condition: service_started} # so it stops last, after the others unregister
       mysql: {condition: service_healthy}
 
   auth:
@@ -95,6 +95,7 @@ services:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in infra/.env}
     depends_on:
+      discovery: {condition: service_started} # so it stops last, after the others unregister
       mysql: {condition: service_healthy}
 
   booking:
@@ -109,6 +110,7 @@ services:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       KAFKA_SERVERS: kafka:9092
     depends_on:
+      discovery: {condition: service_started} # so it stops last, after the others unregister
       mysql: {condition: service_healthy}
       kafka: {condition: service_healthy}
 
@@ -122,6 +124,7 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
     depends_on:
+      discovery: {condition: service_started} # so it stops last, after the others unregister
       redis: {condition: service_healthy}
 
   socket:
@@ -133,6 +136,7 @@ services:
       EUREKA_URL: http://discovery:8761/eureka
       KAFKA_SERVERS: kafka:9092
     depends_on:
+      discovery: {condition: service_started} # so it stops last, after the others unregister
       kafka: {condition: service_healthy}
 
   review:
@@ -146,6 +150,7 @@ services:
       MYSQL_PORT: 3306
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
     depends_on:
+      discovery: {condition: service_started} # so it stops last, after the others unregister
       mysql: {condition: service_healthy}
 
 volumes:

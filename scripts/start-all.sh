@@ -1,39 +1,39 @@
 #!/bin/bash
-# Builds and starts every service. Logs: .run/<service>.log   Stop with scripts/stop-all.sh
-# --no-build skips the build. Needs infra running: docker compose -f infra/docker-compose.yml up -d --wait
+# Builds and starts the infrastructure and every service. Stop with scripts/stop-all.sh
+#   --no-build  use the jars from the last build
+#   --docker    run the services in containers instead of directly (for demos)
+# Logs: .run/<service>.log, or docker compose logs with --docker
 cd "$(dirname "$0")/.." || exit 1
 ROOT=$PWD; RUN=$ROOT/.run; mkdir -p "$RUN"
+COMPOSE=(docker compose -f infra/docker-compose.yml --env-file infra/.env)
+SERVICES="UberServiceDiscovery:8761 UberProject-EntityService:7476 Uber-auth-service:7475 UberProject-BookingService:8001 UberProject-LocationService:7777 UberSocketServer:3002 Uber-review-service:7474"
+build=1; docker=0
+for a in "$@"; do case $a in --no-build) build=0;; --docker) docker=1;; *) echo "Unknown option $a"; exit 1;; esac; done
 JAVA_HOME=$(/usr/libexec/java_home -v 25) || { echo "Java 25 not found. Run scripts/doctor.sh"; exit 1; }
 export JAVA_HOME
 [ -f infra/.env ] || { echo "infra/.env is missing. Run scripts/doctor.sh"; exit 1; }
 [ -s "$RUN/pids" ] && { echo "Already started? Run scripts/stop-all.sh first."; exit 1; }
-for p in 8761 7777 3002 7475 8001 7474; do nc -z localhost $p 2>/dev/null && { echo "Port $p is already in use"; exit 1; }; done
-
-if [ "$1" != "--no-build" ]; then
-  (cd UberProject-EntityService && ./gradlew -q publishToMavenLocal) || exit 1
-  for d in UberServiceDiscovery UberProject-LocationService UberSocketServer Uber-auth-service UberProject-BookingService Uber-review-service; do
-    echo "building $d"; (cd "$d" && ./gradlew -q bootJar) || exit 1
-  done
+if [ $docker = 0 ] || [ -z "$("${COMPOSE[@]}" --profile app ps -q discovery 2>/dev/null)" ]; then
+  for s in $SERVICES; do nc -z localhost "${s#*:}" 2>/dev/null && { echo "Port ${s#*:} is already in use"; exit 1; }; done
 fi
 
-start() { # folder port
-  local jar; jar=$(ls "$ROOT/$1"/build/libs/*.jar 2>/dev/null | grep -v plain | head -1)
-  [ -n "$jar" ] || { echo "$1 has not been built"; fail; }
-  (cd "$ROOT/$1" && exec "$JAVA_HOME/bin/java" -Xmx256m -jar "$jar" >"$RUN/$1.log" 2>&1) &
-  echo "$!" >>"$RUN/pids"
-}
+if [ $build = 1 ]; then
+  for s in $SERVICES; do echo "building ${s%:*}"; (cd "${s%:*}" && ./gradlew -q bootJar) || exit 1; done
+fi
+if [ $docker = 1 ]; then
+  "${COMPOSE[@]}" --profile app up -d --build --wait && echo "All services are running in containers"
+  exit
+fi
+"${COMPOSE[@]}" up -d --wait || exit 1
+
 fail() { "$ROOT/scripts/stop-all.sh"; exit 1; }
-ready() { # folder port
-  for _ in $(seq 1 120); do nc -z localhost "$2" 2>/dev/null && { echo "started $1 on $2"; return; }; sleep 0.5; done
-  echo "$1 did not start. See .run/$1.log"; grep -m1 -A6 -E 'Description:|Caused by' "$RUN/$1.log" | cut -c1-200; fail
-}
-start UberServiceDiscovery; ready UberServiceDiscovery 8761
-start UberProject-LocationService; start UberSocketServer; start Uber-auth-service
-ready UberProject-LocationService 7777; ready UberSocketServer 3002; ready Uber-auth-service 7475
-# Booking looks these two up once while starting (plan task 0.8 removes this wait)
-for _ in $(seq 1 120); do
-  apps=$(curl -s localhost:8761/eureka/apps); [[ $apps == *"<name>LOCATIONSERVICE</name>"* && $apps == *"<name>UBERSOCKETSERVER</name>"* ]] && break; sleep 0.5
+for s in $SERVICES; do # the order does not matter
+  d=${s%:*}
+  (cd "$ROOT/$d" && exec "$JAVA_HOME/bin/java" -Xmx256m -jar build/libs/app.jar >"$RUN/$d.log" 2>&1) &
+  echo "$!" >>"$RUN/pids"
 done
-# Review uses tables created by auth's migrations, so it starts after auth
-start UberProject-BookingService; start Uber-review-service
-ready UberProject-BookingService 8001; ready Uber-review-service 7474
+for s in $SERVICES; do
+  up=0
+  for _ in $(seq 1 180); do curl -sf -o /dev/null "localhost:${s#*:}/actuator/health" && { up=1; break; }; sleep 0.5; done
+  [ $up = 1 ] && echo "started ${s%:*} on ${s#*:}" || { echo "${s%:*} did not start. See .run/${s%:*}.log"; grep -m1 -A6 -E 'Description:|Caused by' "$RUN/${s%:*}.log" | cut -c1-200; fail; }
+done

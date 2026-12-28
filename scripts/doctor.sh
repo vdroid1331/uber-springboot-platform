@@ -15,6 +15,8 @@ j=$(/usr/libexec/java_home -v 25 2>/dev/null); jv=$("$j/bin/java" -version 2>&1 
 [[ $(pnpm -v 2>/dev/null) == 12.* ]] && ok "pnpm $(pnpm -v)" || fail "pnpm 12 not found" "npm install -g pnpm@12"
 docker info >/dev/null 2>&1 && ok "Docker is running" || fail "Docker is not running" "Start Docker Desktop"
 
+[ -d UberCommon ] && ok "UberCommon" || fail "UberCommon is missing" "Clone it next to the services"
+
 echo "Settings (infra/.env)"
 val() { sed -n "s/^$1=//p" infra/.env 2>/dev/null | head -1; }
 if [ -f infra/.env ]; then
@@ -27,12 +29,12 @@ fi
 
 echo "Containers"
 for c in mysql redis kafka mailpit; do
-  h=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "uber-infra-$c-1" 2>/dev/null)
+  h=$(docker inspect -f '{{if and .State.Running .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "uber-infra-$c-1" 2>/dev/null)
   [[ $h == healthy || $h == running ]] && ok "$c" || fail "$c is ${h:-not running}" "docker compose -f infra/docker-compose.yml up -d --wait"
 done
 
 echo "Services"
-for s in discovery:8761 location:7777 socket:3002 auth:7475 booking:8001 review:7474; do
+for s in discovery:8761 location:7777 socket:3002 auth:7475 entity:7476 booking:8001 review:7474; do
   nc -z localhost "${s#*:}" 2>/dev/null && ok "${s%:*} is up on ${s#*:}" || warn "${s%:*} is not running" "scripts/start-all.sh"
 done
 

@@ -1,0 +1,49 @@
+#!/bin/bash
+# Checks that this machine is ready for development and says how to fix what is not.
+# --gemini also makes one free test call to the Gemini API.
+cd "$(dirname "$0")/.." || exit 1
+bad=0
+ok()   { printf '  ok    %s\n' "$1"; }
+warn() { printf '  note  %s\n        %s\n' "$1" "$2"; }
+fail() { printf '  FIX   %s\n        %s\n' "$1" "$2"; bad=1; }
+[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" --no-use && nvm use 26 >/dev/null 2>&1
+
+echo "Tools"
+j=$(/usr/libexec/java_home -v 25 2>/dev/null); jv=$("$j/bin/java" -version 2>&1 | head -1)
+[[ $jv == *'"25'* ]] && ok "Java 25" || fail "Java 25 not found" "brew install openjdk@25, then link it into ~/Library/Java/JavaVirtualMachines"
+[[ $(node -v 2>/dev/null) == v26.* ]] && ok "Node $(node -v)" || fail "Node 26 not active" "nvm install 26 && nvm use 26"
+[[ $(pnpm -v 2>/dev/null) == 12.* ]] && ok "pnpm $(pnpm -v)" || fail "pnpm 12 not found" "npm install -g pnpm@12"
+docker info >/dev/null 2>&1 && ok "Docker is running" || fail "Docker is not running" "Start Docker Desktop"
+
+echo "Settings (infra/.env)"
+val() { sed -n "s/^$1=//p" infra/.env 2>/dev/null | head -1; }
+if [ -f infra/.env ]; then
+  [ -n "$(val MYSQL_ROOT_PASSWORD)" ] && ok "MYSQL_ROOT_PASSWORD" || fail "MYSQL_ROOT_PASSWORD is empty" "Set it in infra/.env"
+  s=$(val JWT_SECRET); [ ${#s} -ge 32 ] && ok "JWT_SECRET" || fail "JWT_SECRET is missing or under 32 characters" "openssl rand -hex 32"
+  [ -n "$(val GEMINI_API_KEY)" ] && ok "GEMINI_API_KEY" || warn "GEMINI_API_KEY is not set (needed from phase 6)" "Create a free key at https://aistudio.google.com/apikey"
+else
+  fail "infra/.env is missing" "cp infra/.env.example infra/.env and fill it in"
+fi
+
+echo "Containers"
+for c in mysql redis kafka mailpit; do
+  h=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "uber-infra-$c-1" 2>/dev/null)
+  [[ $h == healthy || $h == running ]] && ok "$c" || fail "$c is ${h:-not running}" "docker compose -f infra/docker-compose.yml up -d --wait"
+done
+
+echo "Services"
+for s in discovery:8761 location:7777 socket:3002 auth:7475 booking:8001 review:7474; do
+  nc -z localhost "${s#*:}" 2>/dev/null && ok "${s%:*} is up on ${s#*:}" || warn "${s%:*} is not running" "scripts/start-all.sh"
+done
+
+if [ "$1" = "--gemini" ]; then
+  echo "Gemini"
+  key=$(val GEMINI_API_KEY)
+  if [ -z "$key" ]; then fail "No key to test" "Set GEMINI_API_KEY in infra/.env"; else
+    # The key goes in through stdin so it does not show up in the process list.
+    code=$(printf 'header = "x-goog-api-key: %s"\n' "$key" | curl -s -m 30 -o /dev/null -w '%{http_code}' -K - -H 'Content-Type: application/json' \
+      -d '{"contents":[{"parts":[{"text":"Reply with the word ok."}]}]}' https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent)
+    [ "$code" = 200 ] && ok "Gemini answered" || fail "Gemini returned HTTP $code" "400/403: check the key. 429: free limit reached. 404: check the model name."
+  fi
+fi
+echo; [ $bad = 0 ] && echo "Ready." || echo "Fix the items above, then run this again."; exit $bad

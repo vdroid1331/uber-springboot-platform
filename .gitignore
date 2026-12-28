@@ -1,0 +1,9 @@
+# This repo holds infra/, scripts/ and the plan.
+# Each service and the frontend have their own Git repo.
+/Uber*/
+/frontend/
+
+.env
+.run/
+.idea/
+.DS_Store

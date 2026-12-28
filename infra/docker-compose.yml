@@ -193,6 +193,7 @@ services:
       REDIS_PORT: 6379
       KAFKA_SERVERS: kafka:9092
       OSRM_URL: ${OSRM_URL-https://router.project-osrm.org}
+      PHOTON_URL: ${PHOTON_URL-https://photon.komoot.io}
     depends_on:
       discovery: {condition: service_started} # so it stops last, after the others unregister
       kafka: {condition: service_healthy}

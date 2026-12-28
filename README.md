@@ -11,7 +11,7 @@ A ride-hailing backend built from Spring Boot microservices, with three React we
 | `UberProject-EntityService` | [UberProject-EntityService](https://github.com/vdroid1331/UberProject-EntityService) | 7476 | Rider and driver profiles, driver documents, saved places |
 | `UberProject-BookingService` | [UberProject-BookingService](https://github.com/vdroid1331/UberProject-BookingService) | 8001 | Fares, rides, and finding a driver for them |
 | `UberProject-PaymentService` | [UberPaymentService-SpringBoot](https://github.com/vdroid1331/UberPaymentService-SpringBoot) | 7478 | Payments (mock provider), refunds, ledger, earnings |
-| `UberProject-LocationService` | [UberProject-LocationService](https://github.com/vdroid1331/UberProject-LocationService) | 7777 | Driver positions, who is available, nearby search, routes |
+| `UberProject-LocationService` | [UberProject-LocationService](https://github.com/vdroid1331/UberProject-LocationService) | 7777 | Driver positions, who is available, nearby search, routes, place search |
 | `UberSocketServer` | [SocketServer-SpringBoot](https://github.com/vdroid1331/SocketServer-SpringBoot) | 3002 | Live updates over WebSocket |
 | `Uber-review-service` | [Uber-review-service](https://github.com/vdroid1331/Uber-review-service) | 7474 | Two-way ratings and reviews |
 | `UberServiceDiscovery` | [UberServiceDiscovery](https://github.com/vdroid1331/UberServiceDiscovery) | 8761 | Eureka |
@@ -106,12 +106,21 @@ node scripts/smoke-test.mjs     # signup, approval, a full ride, payment, refund
 scripts/stop-all.sh             # database contents are kept
 ```
 
+Then start the apps as described in the [frontend repo](https://github.com/vdroid1331/uber-springboot-frontend). Two scripts help while trying them:
+
+```bash
+node scripts/simulate-drivers.mjs                    # cars that drive around New Delhi, accept rides and complete them
+node scripts/approve-driver.mjs driver@example.com   # approves a driver who added a car and documents
+```
+
+`--center 12.97,77.59` moves the simulated drivers to another city. The other options are at the top of the script.
+
 | Address | What |
 |---|---|
 | http://localhost:8080 | Gateway |
 | http://localhost:8761 | Eureka dashboard |
 | http://localhost:8025 | Test mailbox. Every email and phone code arrives here |
 
-Routes come from the public OSRM demo server, which receives the coordinates of test rides. Set `OSRM_URL` in `infra/.env` to your own server, or to nothing to estimate without a map.
+Routes come from the public OSRM demo server, which receives the coordinates of test rides. Set `OSRM_URL` in `infra/.env` to your own server, or to nothing to estimate without a map. The place search uses the public Photon demo server in the same way (`PHOTON_URL`).
 
 If another program uses port 3002, set `SOCKET_PORT` in `infra/.env`.

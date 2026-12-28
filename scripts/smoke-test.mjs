@@ -2,91 +2,18 @@
 // Walks through signup, approval, a ride, its payment, a refund and ratings through the gateway, then checks every role against every endpoint.
 // Usage: node scripts/smoke-test.mjs [--json results.json]
 // Works the same whether the services run directly or in containers. Adds a few test accounts on each run.
-import { execFileSync } from 'node:child_process';
-import { createHmac } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { Browser, expect, gateway, removeStaff, sleep, staff, stomp, until } from './lib/client.mjs';
 
-const gateway = 'http://localhost:8080', eureka = 'http://localhost:8761', mailbox = 'http://localhost:8025';
-const origins = { rider: 'http://localhost:5173', driver: 'http://localhost:5174', admin: 'http://localhost:5175' };
+const eureka = 'http://localhost:8761', mailbox = 'http://localhost:8025';
 const socketPort = process.env.SOCKET_PORT || readFileSync(new URL('../infra/.env', import.meta.url), 'utf8').match(/^SOCKET_PORT=(\d+)/m)?.[1] || 3002;
-const run = Date.now(), password = `pw-${run}`;
+const run = Date.now();
 const results = {};
 let failed = 0;
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-const expect = (ok, what) => { if (!ok) throw new Error(what); };
-const until = async (fn, what, ms = 15000) => {
-  for (const end = Date.now() + ms; Date.now() < end; await sleep(200)) { const v = await fn(); if (v) return v; }
-  throw new Error(`timed out: ${what}`);
-};
 async function check(name, fn) {
   try { const v = await fn(); results[name] = v; console.log(`PASS  ${name}  ${JSON.stringify(v)}`); }
   catch (e) { failed++; results[name] = `FAIL ${e.cause?.code ?? e.message}`; console.log(`FAIL  ${name}  ${e.cause?.code ?? e.message}`); }
-}
-
-/** Behaves like one browser with one of the web apps open. */
-class Browser {
-  cookies = {};
-  constructor(app) { this.app = app; }
-  async send(method, path, body, headers = {}) {
-    const res = await fetch(`${gateway}/${this.app}${path}`, { method, signal: AbortSignal.timeout(20000), body: body instanceof FormData ? body : body && JSON.stringify(body),
-      headers: { origin: origins[this.app], cookie: this.cookieHeader(), 'x-csrf-token': this.cookies[`${this.app}_csrf`] ?? '', ...(body && !(body instanceof FormData) ? { 'content-type': 'application/json' } : {}), ...headers } });
-    for (const c of res.headers.getSetCookie()) { const [pair] = c.split(';'), i = pair.indexOf('='); const v = pair.slice(i + 1); if (v) this.cookies[pair.slice(0, i)] = v; else delete this.cookies[pair.slice(0, i)]; }
-    const text = await res.text();
-    let json; try { json = JSON.parse(text); } catch { /* not JSON */ }
-    return { status: res.status, json, text, headers: res.headers };
-  }
-  cookieHeader() { return Object.entries(this.cookies).map(([k, v]) => `${k}=${v}`).join('; '); }
-  async signUp(name) {
-    await this.send('GET', '/api/v1/auth/me'); // sets the CSRF cookie
-    this.email = `smoke-${name}-${run}@example.com`;
-    const r = await this.send('POST', `/api/v1/auth/signup/${this.app === 'driver' ? 'driver' : 'rider'}`,
-      { email: this.email, password, name: `Smoke ${name}`, phoneNumber: `+91${String(run).slice(-8)}${String(Browser.next = (Browser.next ?? 10) + 1)}` });
-    expect(r.status === 201, `signup status ${r.status} ${r.text}`); this.id = r.json.id; return r;
-  }
-  /** Asks for prices, then books with the one for an SUV. */
-  async book(trip, paymentMethod = 'ONLINE') {
-    const q = await this.send('POST', '/api/v1/booking/quotes', trip); expect(q.status === 200 && q.json.length === 5, `quotes ${q.status} ${q.text}`);
-    const quote = q.json.find(x => x.carType === 'SUV');
-    const b = await this.send('POST', '/api/v1/booking', { quoteId: quote.quoteId, paymentMethod }); b.quote = quote; return b;
-  }
-  signIn(pw = password) { return this.send('POST', '/api/v1/auth/signin', { email: this.email, password: pw }); }
-}
-
-/** STOMP over a WebSocket, with the browser's cookies. */
-async function stomp(browser) {
-  const ws = new WebSocket(`${gateway.replace('http', 'ws')}/${browser.app}/ws`, { headers: { cookie: browser.cookieHeader(), origin: origins[browser.app] } });
-  const frames = []; let closed = false;
-  ws.onmessage = m => frames.push(String(m.data)); ws.onclose = ws.onerror = () => { closed = true; };
-  const send = (cmd, headers, body = '') => ws.send(`${cmd}\n${Object.entries(headers).map(([k, v]) => `${k}:${v}`).join('\n')}\n\n${body}\0`);
-  ws.onopen = () => send('CONNECT', { 'accept-version': '1.2', host: 'localhost', 'heart-beat': '0,0' });
-  await until(() => closed || frames.some(f => f.startsWith('CONNECTED')), 'WebSocket connection');
-  return { frames, send, refused: closed, close: () => ws.close(),
-    subscribe: (...queues) => queues.forEach(q => send('SUBSCRIBE', { id: q, destination: `/user/queue/${q}` })),
-    say: (destination, body) => send('SEND', { destination: `/app/${destination}`, 'content-type': 'application/json' }, JSON.stringify(body)),
-    got: queue => frames.filter(f => f.startsWith('MESSAGE') && f.includes(`destination:/user/queue/${queue}\n`)).map(f => JSON.parse(f.slice(f.indexOf('\n\n') + 2).replace(/\0[\s\S]*$/, ''))) };
-}
-
-const totp = (secret, step = Math.floor(Date.now() / 30000)) => {
-  const bits = [...secret].map(c => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0')).join('');
-  const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(step));
-  const h = createHmac('sha1', Buffer.from(bits.match(/.{8}/g).map(b => parseInt(b, 2)))).update(counter).digest();
-  return String((h.readUInt32BE(h.at(-1) & 15) & 0x7fffffff) % 1e6).padStart(6, '0');
-};
-/** Test staff can only be made in the database. Their roles are removed again at the end. */
-const sql = q => execFileSync('docker', ['exec', '-i', 'uber-infra-mysql-1', 'sh', '-c', 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot uber_auth'], { input: q });
-const staffIds = [];
-async function staff(role) {
-  const signup = new Browser('rider'); await signup.signUp(role.toLowerCase());
-  staffIds.push(signup.id);
-  sql(`update user_role set role = '${role}' where user_id = ${Number(signup.id)};`);
-  const b = new Browser('admin'); b.email = signup.email; b.id = signup.id;
-  await b.send('GET', '/api/v1/auth/me');
-  const first = await b.signIn();
-  expect(first.json?.next === 'SET_UP_TOTP' && !b.cookies.admin_access, `first step ${first.status} ${first.text}`);
-  const done = await b.send('POST', '/api/v1/auth/signin/totp', { challenge: first.json.challenge, code: totp(first.json.totpSecret) });
-  expect(done.status === 200 && done.json.recoveryCodes.length === 10 && b.cookies.admin_access, `second step ${done.status} ${done.text}`);
-  return b;
 }
 
 let driver = new Browser('driver'), driver2 = new Browser('driver'); // after the ride, "driver" is the one who got it
@@ -248,6 +175,7 @@ await check('role by endpoint matrix', async () => {
     ['PUT', `/api/v1/drivers/${driver.id}/approval`, approve, [401, 403, 403, 403, 403, 403, 200, 403]],
     ['GET', `/api/v1/booking/${bookingId}`, null, [401, 200, 404, 200, 404, 200, 200, 200]],
     ['GET', `/api/v1/booking/${bookingId}/receipt`, null, [401, 200, 404, 200, 404, 200, 200, 200]],
+    ['GET', `/api/v1/booking/${bookingId}/people`, null, [401, 200, 404, 200, 404, 200, 200, 200]],
     ['GET', '/api/v1/booking', null, [401, 200, 200, 200, 200, 200, 200, 200]],
     ['POST', '/api/v1/booking/quotes', trip, [401, 200, 200, 403, 403, 403, 403, 403]],
     ['POST', '/api/v1/booking', { quoteId: 1, paymentMethod: 'CASH' }, [401, 422, 422, 403, 403, 403, 403, 403]], // not their quote
@@ -265,6 +193,7 @@ await check('role by endpoint matrix', async () => {
     ['GET', '/api/v1/payments/refunds', null, [401, 403, 403, 403, 403, 403, 403, 200]],
     ['POST', '/api/v1/payments/refunds/1/reject', null, [401, 403, 403, 403, 403, 403, 403, 0]], // finance: depends on earlier runs
     ['GET', '/api/v1/payments/earnings', null, [401, 403, 403, 200, 200, 403, 403, 403]],
+    ['GET', '/api/v1/payments/earnings/days?days=7', null, [401, 403, 403, 200, 200, 403, 403, 403]],
     ['GET', '/api/v1/payments/ledger', null, [401, 403, 403, 403, 403, 403, 403, 200]],
     ['POST', '/webhooks/mock', {}, [401, 404, 404, 404, 404, 404, 404, 404]],
     ['POST', '/api/location/routes', { from: point, to: point }, [401, 404, 404, 404, 404, 404, 404, 404]],
@@ -273,6 +202,9 @@ await check('role by endpoint matrix', async () => {
     ['GET', `/api/v1/reviews/${reviewId}`, null, [401, 200, 404, 404, 404, 403, 200, 403]],
     ['PUT', `/api/v1/reviews/${reviewId}`, review, [401, 200, 404, 404, 404, 403, 403, 403]],
     ['POST', '/api/v1/reviews', { ...review, bookingId }, [401, 409, 422, 409, 422, 403, 403, 403]],
+    ['POST', '/api/location/map/route', { from: point, to: trip.endLocation }, [401, 200, 200, 200, 200, 404, 404, 404]],
+    ['GET', '/api/location/map/places?q=no', null, [401, 400, 400, 400, 400, 404, 404, 404]], // too short, so the public search is not asked
+    ['GET', '/api/location/drivers/me/online', null, [401, 404, 404, 200, 200, 404, 404, 404]],
     ['PUT', '/api/location/drivers/me/online', point, [401, 404, 404, 204, 204, 404, 404, 404]],
     ['PUT', '/api/location/drivers/me/position', point, [401, 404, 404, 204, 204, 404, 404, 404]],
     ['POST', '/internal/token', {}, [401, 404, 404, 404, 404, 404, 404, 404]],
@@ -320,7 +252,7 @@ await check('no driver near: the rider is told after three attempts', async () =
 });
 Object.values(live).forEach(s => s.close());
 for (const d of [driver, driver2]) await d.send('DELETE', '/api/location/drivers/me/online');
-if (staffIds.length) sql(`delete from user_role where user_id in (${staffIds.map(Number).join()}); update user_session set revoked_at = utc_timestamp(6) where user_id in (${staffIds.map(Number).join()});`);
+removeStaff();
 
 const out = process.argv.indexOf('--json');
 if (out > 0) writeFileSync(process.argv[out + 1], JSON.stringify(results, null, 2));

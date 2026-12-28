@@ -21,10 +21,15 @@ echo "Settings (infra/.env)"
 val() { sed -n "s/^$1=//p" infra/.env 2>/dev/null | head -1; }
 if [ -f infra/.env ]; then
   [ -n "$(val MYSQL_ROOT_PASSWORD)" ] && ok "MYSQL_ROOT_PASSWORD" || fail "MYSQL_ROOT_PASSWORD is empty" "Set it in infra/.env"
-  s=$(val JWT_SECRET); [ ${#s} -ge 32 ] && ok "JWT_SECRET" || fail "JWT_SECRET is missing or under 32 characters" "openssl rand -hex 32"
+  for k in JWT_PRIVATE_KEY SERVICE_SECRET DATA_KEY; do
+    [ -n "$(val $k)" ] && ok "$k" || fail "$k is empty" "scripts/create-secrets.sh"
+  done
+  a=$(val ADMIN_PASSWORD); if [ -z "$(val ADMIN_EMAIL)" ] || [ -z "$a" ]; then
+    warn "ADMIN_EMAIL and ADMIN_PASSWORD are not set, so there is no admin yet" "Choose them in infra/.env, then restart auth"
+  elif [ ${#a} -lt 10 ]; then fail "ADMIN_PASSWORD is too short" "Use at least 10 characters"; else ok "ADMIN_EMAIL and ADMIN_PASSWORD"; fi
   [ -n "$(val GEMINI_API_KEY)" ] && ok "GEMINI_API_KEY" || warn "GEMINI_API_KEY is not set (needed from phase 6)" "Create a free key at https://aistudio.google.com/apikey"
 else
-  fail "infra/.env is missing" "cp infra/.env.example infra/.env and fill it in"
+  fail "infra/.env is missing" "scripts/create-secrets.sh"
 fi
 
 echo "Containers"
@@ -34,8 +39,8 @@ for c in mysql redis kafka mailpit; do
 done
 
 echo "Services"
-for s in discovery:8761 location:7777 socket:3002 auth:7475 entity:7476 booking:8001 review:7474; do
-  nc -z localhost "${s#*:}" 2>/dev/null && ok "${s%:*} is up on ${s#*:}" || warn "${s%:*} is not running" "scripts/start-all.sh"
+socket=$(val SOCKET_PORT); for s in gateway:8080 discovery:8761 location:7777 "socket:${socket:-3002}" auth:7475 entity:7476 booking:8001 review:7474; do
+  { nc -z localhost "${s#*:}" || docker ps --format '{{.Names}}' | grep -qx "uber-infra-${s%:*}-1"; } 2>/dev/null && ok "${s%:*} is up on ${s#*:}" || warn "${s%:*} is not running" "scripts/start-all.sh"
 done
 
 if [ "$1" = "--gemini" ]; then

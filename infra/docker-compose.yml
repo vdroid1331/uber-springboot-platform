@@ -69,42 +69,69 @@ services:
       PORT: 8761
       EUREKA_URL: http://discovery:8761/eureka
 
+  # The only way in. The other services are not reachable from outside.
+  gateway:
+    <<: *service
+    build: {context: ../UberGateway, dockerfile: ../infra/service.Dockerfile}
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      PORT: 8080
+      EUREKA_URL: http://discovery:8761/eureka
+      AUTH_URL: http://auth:7475
+    depends_on:
+      discovery: {condition: service_started} # so it stops last, after the others unregister
+
   entity:
     <<: *service
     build: {context: ../UberProject-EntityService, dockerfile: ../infra/service.Dockerfile}
-    ports: ["127.0.0.1:7476:7476"]
     environment:
       PORT: 7476
       EUREKA_URL: http://discovery:8761/eureka
+      SERVICE_SECRET: ${SERVICE_SECRET:?Run scripts/create-secrets.sh}
+      AUTH_URL: http://auth:7475
+      KAFKA_SERVERS: kafka:9092
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
     depends_on:
       discovery: {condition: service_started} # so it stops last, after the others unregister
       mysql: {condition: service_healthy}
+      kafka: {condition: service_healthy}
 
   auth:
     <<: *service
     build: {context: ../Uber-auth-service, dockerfile: ../infra/service.Dockerfile}
-    ports: ["127.0.0.1:7475:7475"]
     environment:
       PORT: 7475
       EUREKA_URL: http://discovery:8761/eureka
+      SERVICE_SECRET: ${SERVICE_SECRET:?Run scripts/create-secrets.sh}
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in infra/.env}
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?Run scripts/create-secrets.sh}
+      JWT_PREVIOUS_KEY: ${JWT_PREVIOUS_KEY:-}
+      DATA_KEY: ${DATA_KEY:?Run scripts/create-secrets.sh}
+      SIGNUPS_PER_HOUR: ${SIGNUPS_PER_HOUR:-20}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      KAFKA_SERVERS: kafka:9092
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      MAIL_HOST: mailpit
     depends_on:
       discovery: {condition: service_started} # so it stops last, after the others unregister
       mysql: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      redis: {condition: service_healthy}
 
   booking:
     <<: *service
     build: {context: ../UberProject-BookingService, dockerfile: ../infra/service.Dockerfile}
-    ports: ["127.0.0.1:8001:8001"]
     environment:
       PORT: 8001
       EUREKA_URL: http://discovery:8761/eureka
+      SERVICE_SECRET: ${SERVICE_SECRET:?Run scripts/create-secrets.sh}
+      AUTH_URL: http://auth:7475
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
@@ -117,10 +144,11 @@ services:
   location:
     <<: *service
     build: {context: ../UberProject-LocationService, dockerfile: ../infra/service.Dockerfile}
-    ports: ["127.0.0.1:7777:7777"]
     environment:
       PORT: 7777
       EUREKA_URL: http://discovery:8761/eureka
+      SERVICE_SECRET: ${SERVICE_SECRET:?Run scripts/create-secrets.sh}
+      AUTH_URL: http://auth:7475
       REDIS_HOST: redis
       REDIS_PORT: 6379
     depends_on:
@@ -130,10 +158,11 @@ services:
   socket:
     <<: *service
     build: {context: ../UberSocketServer, dockerfile: ../infra/service.Dockerfile}
-    ports: ["127.0.0.1:3002:3002"]
     environment:
       PORT: 3002
       EUREKA_URL: http://discovery:8761/eureka
+      SERVICE_SECRET: ${SERVICE_SECRET:?Run scripts/create-secrets.sh}
+      AUTH_URL: http://auth:7475
       KAFKA_SERVERS: kafka:9092
     depends_on:
       discovery: {condition: service_started} # so it stops last, after the others unregister
@@ -142,10 +171,11 @@ services:
   review:
     <<: *service
     build: {context: ../Uber-review-service, dockerfile: ../infra/service.Dockerfile}
-    ports: ["127.0.0.1:7474:7474"]
     environment:
       PORT: 7474
       EUREKA_URL: http://discovery:8761/eureka
+      SERVICE_SECRET: ${SERVICE_SECRET:?Run scripts/create-secrets.sh}
+      AUTH_URL: http://auth:7475
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}

@@ -105,7 +105,7 @@ Payments use a mock provider: no real money and no card details.
 | Intercity | 30 km and more |
 | Parcel | Handed over with a code that the recipient has |
 
-Drivers choose which kinds they take. Prices rise where many riders wait for few cars, up to a limit per city. Staff draw zones on a map: service areas, places without pickups, and airports with a fee and a queue.
+Drivers choose which kinds they take. Prices rise where many riders wait for few cars, up to a limit per city, and drivers who are online see those places on their map. Staff draw zones on a map: service areas, places without pickups, and airports with a fee and a queue.
 
 During a ride, both sides can chat and call without seeing a phone number (calls use a mock provider), and press an emergency button that every member of staff with `ride:manage` sees. The rider can send friends a link to follow the ride.
 

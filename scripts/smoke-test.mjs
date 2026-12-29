@@ -79,6 +79,7 @@ await check('drivers add a licence, car and documents, and staff approve them', 
 });
 let lonely; // a ride where no driver is near, checked at the end because it takes 45 seconds
 const live = {};
+let at = {}; // where the drivers are
 await check('approved drivers go online', async () => {
   lonely = (await loner.book({ startLocation: { latitude: -50, longitude: -140 }, endLocation: { latitude: -50.1, longitude: -140 } })).json.bookingId;
   for (const d of [driver, driver2]) await until(async () => (await d.send('PUT', '/api/location/drivers/me/online', point)).status === 204, 'going online');
@@ -106,10 +107,12 @@ await check('two drivers accept at the same moment: one gets the ride, the other
   return { riderToldAfterMs: ms };
 });
 await check('the rider sees the car move, live', async () => {
-  const next = { latitude: point.latitude + 0.001, longitude: point.longitude }; live.driver.say('position', next); live.driver2.say('position', point);
+  const next = { latitude: point.latitude + 0.001, longitude: point.longitude }; at = { driver: next, driver2: point }; for (const d in at) live[d].say('position', at[d]);
   const m = await until(() => live.rider.got('driver-location')[0], 'position'); await sleep(300);
   expect(m.bookingId === bookingId && m.position.latitude === next.latitude && live.rider.got('driver-location').length === 1 && Date.parse(m.arrivesAt) > Date.now() - 5000, JSON.stringify(m)); return 'moved';
 });
+// Like the app, or they would be offline after 30 seconds. While a driver is offline this does nothing
+setInterval(() => { for (const d in at) live[d].say('position', at[d]); }, 5000).unref();
 await check('a busy driver gets no offers', async () => {
   const other = (await stranger.book(trip)).json.bookingId, has = d => live[d].got('ride-offers').some(o => o.bookingId === other);
   await until(() => has('driver2'), 'offer for the free driver'); await sleep(500); expect(!has('driver'), 'the busy driver was asked');
@@ -265,7 +268,9 @@ await check('two riders share one car', async () => {
 });
 await check('prices rise where many riders wait for few cars', async () => {
   const [quote] = await until(async () => { const q = (await stranger.send('POST', '/api/v1/booking/quotes', trip)).json; return q[0].fare.surgePercent > 100 && q; }, 'higher prices', 25000), { surgePercent, surgePaise } = quote.fare; expect(surgePaise > 0, JSON.stringify(quote));
-  const cell = (await ops.send('GET', '/api/location/live/demand')).json.find(c => Math.abs(c.latitude - point.latitude) <= c.size && Math.abs(c.longitude - point.longitude) <= c.size); expect(cell?.percent > 100 && cell.requests >= 3, JSON.stringify(cell)); return { percent: surgePercent };
+  const cell = (await ops.send('GET', '/api/location/live/demand')).json.find(c => Math.abs(c.latitude - point.latitude) <= c.size && Math.abs(c.longitude - point.longitude) <= c.size); expect(cell?.percent > 100 && cell.requests >= 3, JSON.stringify(cell));
+  const seen = await until(async () => { at.driver = point; live.driver.say('position', point); const all = (await driver.send('GET', '/api/location/drivers/me/demand')).json; return all.some(c => c.level > 1 && Math.abs(c.latitude - point.latitude) <= c.size && Math.abs(c.longitude - point.longitude) <= c.size) && all; }, 'the map of the driver', 25000); expect(seen.every(c => !('requests' in c)), 'counts of requests');
+  return { percent: surgePercent };
 });
 await check('no pickups in a closed zone, and a queue at an airport', async () => {
   const square = by => [[-by, -by], [-by, by], [by, by], [by, -by]].map(([a, b]) => ({ latitude: point.latitude + 0.2 + a, longitude: point.longitude + b })), middle = { latitude: point.latitude + 0.2, longitude: point.longitude };
@@ -274,9 +279,9 @@ await check('no pickups in a closed zone, and a queue at an airport', async () =
   try {
     const closed = await ask(); expect(closed.status === 422, `pickup in a closed zone: ${closed.status}`);
     expect((await finance.send('PUT', `/api/v1/booking/zones/${zoneId}`, { ...zone, type: 'AIRPORT', pickupFeePaise: 9900 })).status === 200, 'airport'); const open = await ask(); expect(open.json?.[0].fare.feesPaise === 9900, `${open.status} ${open.text}`);
-    const place = await until(async () => { live.driver.say('position', middle); const q = (await driver.send('GET', '/api/location/drivers/me/queue')).json; return q.place && q; }, 'the queue', 25000); expect(place.place === 1 && place.airport === zone.name, JSON.stringify(place));
+    const place = await until(async () => { at.driver = middle; live.driver.say('position', middle); const q = (await driver.send('GET', '/api/location/drivers/me/queue')).json; return q.place && q; }, 'the queue', 25000); expect(place.place === 1 && place.airport === zone.name, JSON.stringify(place));
   } finally { await finance.send('DELETE', `/api/v1/booking/zones/${zoneId}`); }
-  live.driver.say('position', point); return 'both';
+  at.driver = point; live.driver.say('position', point); return 'both';
 });
 await check('a company pays for a ride and gets an invoice', async () => {
   const opened = await ann.send('POST', '/api/v1/businesses', { name: `Smoke ${run}`, billingAddress: '1 Test Road' }); expect(opened.json?.business.status === 'PENDING', `${opened.status} ${opened.text}`); businessId = opened.json.business.id;
@@ -418,6 +423,7 @@ await check('role by endpoint matrix', async () => {
     ['GET', '/api/v1/booking/sos', null, [401, 403, 403, 403, 403, 403, 200, 403]],
     ['POST', '/api/v1/booking/sos/0/handle', { note: 'x' }, [401, 403, 403, 403, 403, 403, 409, 403]],
     ['GET', '/api/location/live/demand', null, [401, 404, 404, 404, 404, 200, 200, 200]],
+    ['GET', '/api/location/drivers/me/demand', null, [401, 404, 404, 200, 200, 404, 404, 404]],
     ['GET', '/api/location/drivers/me/queue', null, [401, 404, 404, 200, 200, 404, 404, 404]],
     ['GET', '/api/location/surge?latitude=1&longitude=1', null, [401, 404, 404, 404, 404, 404, 404, 404]],
     ['GET', `/api/location/places/${driver.id}`, null, [401, 404, 404, 404, 404, 404, 404, 404]],

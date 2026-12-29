@@ -14,6 +14,7 @@ A ride-hailing backend built from Spring Boot microservices, with three React we
 | `UberProject-LocationService` | [UberProject-LocationService](https://github.com/vdroid1331/UberProject-LocationService) | 7777 | Driver positions, who is available, nearby search, routes, place search |
 | `UberSocketServer` | [SocketServer-SpringBoot](https://github.com/vdroid1331/SocketServer-SpringBoot) | 3002 | Live updates over WebSocket |
 | `Uber-review-service` | [Uber-review-service](https://github.com/vdroid1331/Uber-review-service) | 7474 | Two-way ratings and reviews |
+| `UberAdminService` | Not on GitHub yet | 7479 | Audit log, dashboard numbers, feature switches, service health, failed messages |
 | `UberServiceDiscovery` | [UberServiceDiscovery](https://github.com/vdroid1331/UberServiceDiscovery) | 8761 | Eureka |
 | `UberCommon` | [UberSpringboot-Common](https://github.com/vdroid1331/UberSpringboot-Common) | | Shared events and request types, security, service clients, Kafka support |
 | `frontend` | [uber-springboot-frontend](https://github.com/vdroid1331/uber-springboot-frontend) | 5173 to 5175 | Rider, driver and admin apps |
@@ -25,12 +26,13 @@ The folder names matter: the scripts and builds expect them.
 ```mermaid
 flowchart LR
   apps[Web apps] --> gateway[Gateway]
-  gateway --> auth[Auth] & entity[Entity] & booking[Booking] & payment[Payment] & location[Location] & socket[Socket] & review[Review]
-  auth & entity & booking & payment & location & socket & review <--> kafka[(Kafka)]
+  gateway --> auth[Auth] & entity[Entity] & booking[Booking] & payment[Payment] & location[Location] & socket[Socket] & review[Review] & admin[Admin]
+  auth & entity & booking & payment & location & socket & review & admin <--> kafka[(Kafka)]
   booking & location --> entity
   booking --> location
   entity --> storage[(Document storage)]
   review --> booking
+  admin --> location
 ```
 
 ### How a ride finds its driver
@@ -56,7 +58,8 @@ If nobody accepts within 15 seconds, booking asks again with a wider radius (5, 
 
 | Topic | Key | From | To |
 |---|---|---|---|
-| `user.registered` | user | auth | entity |
+| `user.registered` | user | auth | entity, admin |
+| `account.status` | user | auth | entity |
 | `driver.profile` | driver | entity | location |
 | `driver.position` | driver | socket | location |
 | `driver.location` | driver | location | socket |
@@ -64,12 +67,13 @@ If nobody accepts within 15 seconds, booking asks again with a wider radius (5, 
 | `ride.candidates` | booking | location | booking |
 | `ride.offers` | booking | booking | socket |
 | `ride.accepted`, `ride.declined` | booking | socket | booking |
-| `ride.status` | booking | booking | socket, location |
+| `ride.status` | booking | booking | socket, location, admin |
 | `payment.requested` | booking | booking | payment |
-| `payment.status` | booking | payment | booking, socket |
+| `payment.status` | booking | payment | booking, socket, admin |
 | `rating.changed` | person | review | entity |
+| `admin.action` | what it is about | every service with staff actions | admin |
 
-A message that cannot be handled goes to the same topic with `.dlt` at the end.
+A message that cannot be handled goes to the same topic with `.dlt` at the end. Staff see it in the admin app and can send it again.
 
 ### From the ride to the money
 
@@ -79,6 +83,10 @@ A message that cannot be handled goes to the same topic with `.dlt` at the end.
 4. The payment is split between driver and platform in a double-entry ledger, and both sides can rate each other.
 
 Payments use a mock provider: no real money and no card details.
+
+### Staff
+
+Staff actions are in the service that owns the data, and each has its own permission. Every one is saved together with an `admin.action` event, which ends up in an audit log that nobody can change. Refunds, role changes and exports need a new authenticator code, and phone and document numbers are masked until someone gives a reason to see them.
 
 ### Rules
 
@@ -102,15 +110,15 @@ To get an admin account, set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `infra/.env`.
 
 ```bash
 scripts/start-all.sh            # builds and starts everything; --docker runs the services in containers
-node scripts/smoke-test.mjs     # signup, approval, a full ride, payment, refund and ratings, then every role against every endpoint
+node scripts/smoke-test.mjs     # signup, approval, a full ride, payment, refund, ratings and staff actions, then every role against every endpoint
 scripts/stop-all.sh             # database contents are kept
 ```
 
-Then start the apps as described in the [frontend repo](https://github.com/vdroid1331/uber-springboot-frontend). Two scripts help while trying them:
+Then start the apps as described in the [frontend repo](https://github.com/vdroid1331/uber-springboot-frontend). Some scripts help while trying them:
 
 ```bash
 node scripts/simulate-drivers.mjs                    # cars that drive around New Delhi, accept rides and complete them
-node scripts/approve-driver.mjs driver@example.com   # approves a driver who added a car and documents
+node scripts/approve-driver.mjs driver@example.com   # approves a driver who added a car and documents, without the admin app
 ```
 
 `--center 12.97,77.59` moves the simulated drivers to another city. The other options are at the top of the script.

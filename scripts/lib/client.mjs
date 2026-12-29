@@ -66,11 +66,15 @@ export const totp = (secret, step = Math.floor(Date.now() / 30000)) => {
 /** Test staff can only be made in the database. Their roles are removed again at the end. */
 export const sql = (q, database = 'uber_auth') => execFileSync('docker', ['exec', '-i', 'uber-infra-mysql-1', 'sh', '-c', 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot -N "$1"', 'sh', database], { input: q, encoding: 'utf8' });
 const staffIds = [];
-export async function staff(role) {
+/** An account that has not signed in yet, so without a second factor. */
+export async function newStaff(role) {
   const signup = new Browser('rider'); await signup.signUp(role.toLowerCase());
   staffIds.push(signup.id);
   sql(`update user_role set role = '${role}' where user_id = ${Number(signup.id)};`);
-  const b = new Browser('admin'); b.email = signup.email; b.id = signup.id;
+  return { id: signup.id, email: signup.email, password };
+}
+export async function staff(role) {
+  const b = Object.assign(new Browser('admin'), await newStaff(role));
   await b.send('GET', '/api/v1/auth/me');
   const first = await b.signIn();
   expect(first.json?.next === 'SET_UP_TOTP' && !b.cookies.admin_access, `first step ${first.status} ${first.text}`);
@@ -79,7 +83,7 @@ export async function staff(role) {
   return b;
 }
 /** Call this at the end, so that no test account keeps a staff role. */
-export function removeStaff() {
-  const ids = staffIds.splice(0).map(Number).join();
+export function removeStaff(...others) {
+  const ids = [...staffIds.splice(0), ...others].map(Number).join();
   if (ids) sql(`delete from user_role where user_id in (${ids}); update user_session set revoked_at = utc_timestamp(6) where user_id in (${ids});`);
 }

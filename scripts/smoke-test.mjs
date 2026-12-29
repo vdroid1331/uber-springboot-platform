@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Walks through signup, approval, a ride, its payment, a refund and ratings through the gateway, then checks every role against every endpoint.
+// Walks through signup, approval, a ride, its payment, a refund, ratings and the work of staff through the gateway, then checks every role against every endpoint.
 // Usage: node scripts/smoke-test.mjs [--json results.json]
 // Works the same whether the services run directly or in containers. Adds a few test accounts on each run.
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -18,13 +18,13 @@ async function check(name, fn) {
 
 let driver = new Browser('driver'), driver2 = new Browser('driver'); // after the ride, "driver" is the one who got it
 const rider = new Browser('rider'), stranger = new Browser('rider'), loner = new Browser('rider'), pending = new Browser('driver');
-const nobody = new Browser('rider');
-let ops, finance, support, bookingId, reviewId, fare;
+const nobody = new Browser('rider'), guest = new Browser('rider');
+let ops, finance, support, boss, bookingId, reviewId, fare;
 const point = { latitude: 10 + (run % 60000) / 1000, longitude: 20 + (run % 90000) / 1000 }; // away from drivers of earlier runs
 const trip = { startLocation: point, endLocation: { latitude: point.latitude + 0.02, longitude: point.longitude } };
 
 await check('every service is in Eureka', async () => {
-  const wanted = ['LOCATIONSERVICE', 'UBERAUTHSERVICE', 'UBERBOOKINGSERVICE', 'UBERENTITYSERVICE', 'UBERGATEWAY', 'UBERPAYMENTSERVICE', 'UBERREVIEWSERVICE', 'UBERSOCKETSERVER'];
+  const wanted = ['LOCATIONSERVICE', 'UBERADMINSERVICE', 'UBERAUTHSERVICE', 'UBERBOOKINGSERVICE', 'UBERENTITYSERVICE', 'UBERGATEWAY', 'UBERPAYMENTSERVICE', 'UBERREVIEWSERVICE', 'UBERSOCKETSERVER'];
   await until(async () => {
     const r = await (await fetch(`${eureka}/eureka/apps`, { headers: { accept: 'application/json' } })).json();
     const names = [].concat(r.applications?.application ?? []).map(a => a.name);
@@ -39,7 +39,7 @@ await check('signup and sign in; tokens only in HttpOnly cookies', async () => {
   const r = await rider.signIn(); expect(r.status === 200, `status ${r.status}`);
   const set = r.headers.getSetCookie(); expect(set.length === 2 && set.every(c => /HttpOnly/.test(c)), 'cookies');
   expect(!r.text.includes(rider.cookies.rider_access), 'token in body');
-  for (const b of [stranger, loner, driver, driver2, pending]) { await b.signUp(`${b.app}${Math.random().toString(36).slice(2, 6)}`); expect((await b.signIn()).status === 200, 'sign in'); }
+  for (const b of [stranger, loner, guest, driver, driver2, pending]) { await b.signUp(`${b.app}${Math.random().toString(36).slice(2, 6)}`); expect((await b.signIn()).status === 200, 'sign in'); }
   return { status: r.status };
 });
 await check('signup event creates the profile through Kafka', async () => {
@@ -59,7 +59,7 @@ await check('email link arrives and works once', async () => {
   expect((await rider.send('GET', '/api/v1/auth/me')).json.emailVerified, 'not verified'); return { first: 204, again: 400 };
 });
 await check('staff sign in with a second factor', async () => {
-  [ops, finance, support] = [await staff('OPS_MANAGER'), await staff('FINANCE'), await staff('SUPPORT_AGENT')];
+  [ops, finance, support, boss] = [await staff('OPS_MANAGER'), await staff('FINANCE'), await staff('SUPPORT_AGENT'), await staff('SUPER_ADMIN')];
   const me = (await ops.send('GET', '/api/v1/auth/me')).json;
   expect(me.permissions.includes('driver:approve') && !me.permissions.includes('refund:approve'), JSON.stringify(me)); return { permissions: me.permissions.length };
 });
@@ -161,11 +161,47 @@ await check('both sides rate each other, and the profiles show it', async () => 
   expect((await driver.send('POST', '/api/v1/reviews', { rating: 5, bookingId })).status === 201, 'review by the driver');
   await until(async () => (await driver.send('GET', '/api/v1/drivers/me')).json.rating === 4.5 && (await rider.send('GET', '/api/v1/riders/me')).json.rating === 5, 'the averages'); return { create: c.status, read: g.status };
 });
+const audited = (target, action) => until(async () => (await boss.send('GET', `/api/v1/admin/audit?target=${target}`)).json.items.find(e => e.action === action), `${action} in the audit log`);
+await check('staff give a ride to another driver, then cancel it', async () => {
+  const id = (await guest.book(trip)).json.bookingId, offered = d => until(() => live[d].got('ride-offers').some(o => o.bookingId === id && o.open), 'ride offer');
+  const now = async status => until(async () => { const r = (await ops.send('GET', `/api/v1/booking/${id}`)).json; return r.bookingStatus === status && r; }, status);
+  await offered('driver'); live.driver.say('rideResponse', { response: true, bookingId: id }); expect((await now('DRIVER_ASSIGNED')).driverId === driver.id, 'driver');
+  const onMap = (await ops.send('GET', '/api/location/live')).json.find(d => d.driverId === driver.id); expect(onMap?.bookingId === id, 'live map');
+  expect((await ops.send('POST', `/api/v1/booking/${id}/reassign`, { note: 'Flat tyre' })).status === 200, 'reassign');
+  await until(() => live.driver.got('ride-status').some(m => m.bookingId === id && m.status === 'REQUESTED'), 'news for the first driver');
+  await offered('driver2'); live.driver2.say('rideResponse', { response: true, bookingId: id }); expect((await now('DRIVER_ASSIGNED')).driverId === driver2.id, 'second driver');
+  const c = await ops.send('POST', `/api/v1/booking/${id}/force-cancel`, { reason: 'SAFETY', note: 'Smoke test' }); expect(c.json?.bookingStatus === 'CANCELLED' && !c.json.cancellationFeePaise, `${c.status} ${c.text}`);
+  const { history } = (await support.send('GET', `/api/v1/booking/${id}/timeline`)).json; expect(history.at(-1).note === 'Smoke test', JSON.stringify(history));
+  await audited(`ride:${id}`, 'ride.cancel'); return history.map(h => h.status);
+});
+await check('staff see masked numbers, and every look at a full one is logged', async () => {
+  const row = (await support.send('GET', `/api/v1/riders?q=${guest.id}`)).json.items.find(r => r.id === guest.id); expect(/•/.test(row.phoneNumber), row.phoneNumber);
+  const full = await support.send('POST', `/api/v1/riders/${guest.id}/reveal`, { reason: 'Lost phone' }); expect(/^\+91\d+$/.test(full.json?.phoneNumber), `${full.status} ${full.text}`);
+  const entry = await audited(`rider:${guest.id}`, 'rider.reveal'); expect(entry.actorId === support.id && entry.note === 'Lost phone' && !JSON.stringify(entry).includes(full.json.phoneNumber), JSON.stringify(entry)); return 'logged';
+});
+await check('a suspended rider cannot book until staff restore the account', async () => {
+  const set = suspended => ops.send('PUT', `/api/v1/auth/users/${guest.id}/status`, { suspended, reason: 'Smoke test' }), s = await set(true); expect(s.status === 204, `${s.status} ${s.text}`);
+  expect((await guest.signIn()).status !== 200, 'signed in'); await until(async () => (await guest.send('POST', '/api/v1/auth/refresh')).status === 401, 'the end of the session');
+  expect((await set(false)).status === 204, 'restore'); const back = await guest.signIn(); expect(back.status === 200, `sign in ${back.status} ${back.text}`); return 'restored';
+});
+await check('staff switch cash off for everyone', async () => {
+  const cash = on => boss.send('PUT', '/api/v1/admin/flags/CASH', { on, note: 'Smoke test' }), off = await cash(false); expect(off.json?.on === false, `${off.status} ${off.text}`);
+  try {
+    await until(async () => { const b = await guest.book({ startLocation: { latitude: -51, longitude: -140 }, endLocation: { latitude: -51.1, longitude: -140 } }, 'CASH');
+      if (b.status === 201) await guest.send('POST', `/api/v1/booking/${b.json.bookingId}/cancel`, { reason: 'CHANGED_PLANS' }); return b.status === 422; }, 'the switch', 25000);
+  } finally { expect((await cash(true)).json?.on === true, 'on again'); }
+  return 'off, then on';
+});
+await check('the dashboard and the service list', async () => {
+  const o = await until(async () => { const r = (await finance.send('GET', '/api/v1/admin/overview')).json; return r.today.completed > 0 && r.today.revenuePaise > 0 && r; }, 'numbers');
+  expect(o.driversOnline >= 2 && o.days.length === 7, JSON.stringify(o)); const list = (await boss.send('GET', '/api/v1/admin/system/services')).json;
+  expect(list.length === 9 && list.every(x => x.status === 'UP'), JSON.stringify(list)); return { today: o.today };
+});
 await check('role by endpoint matrix', async () => {
-  const who = { none: nobody, rider, stranger, driver, driver2, support, ops, finance };
+  const who = { none: nobody, rider, stranger, driver, driver2, support, ops, finance, boss };
   await nobody.send('GET', '/api/v1/auth/me');
   const approve = { status: 'APPROVED' }, review = { content: 'x', rating: 1 };
-  const rows = [ // columns in the order of "who"; 404 hides that something exists
+  const rows = [ // columns in the order of "who"; 404 hides that something exists. Without a last value, the boss may do what any staff may do
     ['GET', '/api/v1/auth/me', null, [401, 200, 200, 200, 200, 200, 200, 200]],
     ['GET', '/api/v1/auth/sessions', null, [401, 200, 200, 200, 200, 200, 200, 200]],
     ['GET', '/api/v1/riders/me', null, [401, 200, 200, 403, 403, 403, 403, 403]],
@@ -198,7 +234,8 @@ await check('role by endpoint matrix', async () => {
     ['POST', '/webhooks/mock', {}, [401, 404, 404, 404, 404, 404, 404, 404]],
     ['POST', '/api/location/routes', { from: point, to: point }, [401, 404, 404, 404, 404, 404, 404, 404]],
     ['PUT', `/api/v1/booking/${bookingId}/status`, { status: 'COMPLETED' }, [401, 409, 404, 409, 404, 403, 403, 403]],
-    ['GET', '/api/v1/reviews', null, [401, 200, 200, 200, 200, 403, 200, 403]],
+    ['GET', '/api/v1/reviews', null, [401, 200, 200, 200, 200, 403, 403, 403]],
+    ['GET', '/api/v1/reviews/received', null, [401, 200, 200, 200, 200, 403, 403, 403]],
     ['GET', `/api/v1/reviews/${reviewId}`, null, [401, 200, 404, 404, 404, 403, 200, 403]],
     ['PUT', `/api/v1/reviews/${reviewId}`, review, [401, 200, 404, 404, 404, 403, 403, 403]],
     ['POST', '/api/v1/reviews', { ...review, bookingId }, [401, 409, 422, 409, 422, 403, 403, 403]],
@@ -207,8 +244,40 @@ await check('role by endpoint matrix', async () => {
     ['GET', '/api/location/drivers/me/online', null, [401, 404, 404, 200, 200, 404, 404, 404]],
     ['PUT', '/api/location/drivers/me/online', point, [401, 404, 404, 204, 204, 404, 404, 404]],
     ['PUT', '/api/location/drivers/me/position', point, [401, 404, 404, 204, 204, 404, 404, 404]],
+    ['POST', `/api/v1/reviews/${reviewId}/report`, { reason: 'x' }, [401, 404, 404, 204, 404, 403, 403, 403]],
+    ['GET', '/api/v1/reviews/search', null, [401, 403, 403, 403, 403, 403, 200, 403]],
+    ['PUT', `/api/v1/reviews/${reviewId}/moderation`, { hidden: false, note: 'Fine' }, [401, 403, 403, 403, 403, 403, 204, 403]],
+    ['GET', '/api/v1/booking/search', null, [401, 403, 403, 403, 403, 200, 200, 200]],
+    ['GET', '/api/v1/booking/export', null, [401, 403, 403, 403, 403, 200, 200, 200]],
+    ['GET', '/api/v1/booking/open', null, [401, 403, 403, 403, 403, 200, 200, 200]],
+    ['GET', '/api/v1/booking/cities', null, [401, 403, 403, 403, 403, 200, 200, 200]],
+    ['GET', `/api/v1/booking/${bookingId}/timeline`, null, [401, 403, 403, 403, 403, 200, 200, 200]],
+    ['POST', `/api/v1/booking/${bookingId}/force-cancel`, { reason: 'SAFETY', note: 'x' }, [401, 403, 403, 403, 403, 403, 409, 403]],
+    ['POST', `/api/v1/booking/${bookingId}/reassign`, { note: 'x' }, [401, 403, 403, 403, 403, 403, 409, 403]],
+    ['GET', '/api/v1/booking/pricing', null, [401, 403, 403, 403, 403, 403, 403, 200]],
+    ['GET', '/api/v1/riders', null, [401, 403, 403, 403, 403, 200, 200, 403]],
+    ['GET', '/api/v1/riders/export', null, [401, 403, 403, 403, 403, 200, 200, 403]],
+    ['POST', `/api/v1/riders/${rider.id}/reveal`, { reason: 'x' }, [401, 403, 403, 403, 403, 200, 200, 403]],
+    ['GET', '/api/v1/drivers', null, [401, 403, 403, 403, 403, 403, 200, 403]],
+    ['GET', '/api/v1/drivers/export', null, [401, 403, 403, 403, 403, 403, 200, 403]],
+    ['POST', `/api/v1/drivers/${driver.id}/reveal`, { reason: 'x' }, [401, 403, 403, 403, 403, 403, 200, 403]],
+    ['GET', '/api/v1/payments/search', null, [401, 403, 403, 403, 403, 403, 403, 200]],
+    ['GET', '/api/v1/payments/export', null, [401, 403, 403, 403, 403, 403, 403, 200]],
+    ['GET', `/api/v1/payments/bookings/${bookingId}/details`, null, [401, 403, 403, 403, 403, 403, 403, 200]],
+    ['GET', '/api/v1/auth/staff', null, [401, 403, 403, 403, 403, 403, 403, 403, 200]],
+    ['GET', '/api/v1/auth/roles', null, [401, 403, 403, 403, 403, 403, 403, 403, 200]],
+    ['PUT', `/api/v1/auth/staff/${rider.id}/roles`, { roles: ['SUPER_ADMIN'] }, [401, 403, 403, 403, 403, 403, 403, 403, 404]],
+    ['GET', '/api/v1/admin/overview', null, [401, 404, 404, 404, 404, 403, 403, 200]],
+    ['GET', '/api/v1/admin/audit', null, [401, 404, 404, 404, 404, 403, 403, 403, 200]],
+    ['GET', '/api/v1/admin/audit/export', null, [401, 404, 404, 404, 404, 403, 403, 403, 200]],
+    ['GET', '/api/v1/admin/flags', null, [401, 404, 404, 404, 404, 403, 403, 403, 200]],
+    ['GET', '/api/v1/admin/system/dead-letters', null, [401, 404, 404, 404, 404, 403, 403, 403, 200]],
+    ['GET', '/api/location/live', null, [401, 404, 404, 404, 404, 200, 200, 200]],
+    ['GET', '/api/location/live/count', null, [401, 404, 404, 404, 404, 404, 404, 404]],
+    ['GET', '/internal/flags', null, [401, 404, 404, 404, 404, 404, 404, 404]],
     ['POST', '/internal/token', {}, [401, 404, 404, 404, 404, 404, 404, 404]],
   ];
+  for (const [, , , statuses] of rows) statuses[8] ??= statuses.slice(5).find(status => status !== 403) ?? 403;
   const wrong = [];
   await Promise.all(Object.entries(who).map(async ([name, browser], i) => {
     for (const [method, path, body, statuses] of rows) {
@@ -225,7 +294,7 @@ await check('changes from another site are refused', async () => {
 });
 await check('services refuse calls that skip the gateway', async () => {
   const seen = {};
-  for (const [name, port, path] of [['auth', 7475, '/api/v1/auth/me'], ['entity', 7476, '/api/v1/riders/1'], ['booking', 8001, '/api/v1/booking/1'], ['payment', 7478, '/api/v1/payments'], ['review', 7474, '/api/v1/reviews'], ['location', 7777, '/api/location/drivers/me/online'], ['socket', socketPort, '/ws']]) {
+  for (const [name, port, path] of [['auth', 7475, '/api/v1/auth/me'], ['entity', 7476, '/api/v1/riders/1'], ['booking', 8001, '/api/v1/booking/1'], ['payment', 7478, '/api/v1/payments'], ['review', 7474, '/api/v1/reviews'], ['admin', 7479, '/api/v1/admin/overview'], ['location', 7777, '/api/location/drivers/me/online'], ['socket', socketPort, '/ws']]) {
     seen[name] = await fetch(`http://localhost:${port}${path}`).then(r => r.status, () => 'unreachable');
     expect([401, 'unreachable'].includes(seen[name]), `${name}: ${seen[name]}`);
   }

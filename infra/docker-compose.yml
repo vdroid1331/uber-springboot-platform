@@ -229,6 +229,23 @@ services:
       mysql: {condition: service_healthy}
       kafka: {condition: service_healthy}
 
+  admin:
+    <<: *service
+    build: {context: ../UberAdminService, dockerfile: ../infra/service.Dockerfile}
+    environment:
+      PORT: 7479
+      EUREKA_URL: http://discovery:8761/eureka
+      SERVICE_SECRET: ${SERVICE_SECRET:?Run scripts/create-secrets.sh}
+      AUTH_URL: http://auth:7475
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      KAFKA_SERVERS: kafka:9092
+    depends_on:
+      discovery: {condition: service_started} # so it stops last, after the others unregister
+      mysql: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+
 volumes:
   mysql-data:
   storage-data:

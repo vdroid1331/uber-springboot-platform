@@ -39,7 +39,7 @@ for c in mysql redis kafka mailpit storage; do
 done
 
 echo "Services"
-socket=$(val SOCKET_PORT); for s in gateway:8080 discovery:8761 location:7777 "socket:${socket:-3002}" auth:7475 entity:7476 booking:8001 payment:7478 review:7474; do
+socket=$(val SOCKET_PORT); for s in gateway:8080 discovery:8761 location:7777 "socket:${socket:-3002}" auth:7475 entity:7476 booking:8001 payment:7478 review:7474 admin:7479; do
   { nc -z localhost "${s#*:}" || docker ps --format '{{.Names}}' | grep -qx "uber-infra-${s%:*}-1"; } 2>/dev/null && ok "${s%:*} is up on ${s#*:}" || warn "${s%:*} is not running" "scripts/start-all.sh"
 done
 

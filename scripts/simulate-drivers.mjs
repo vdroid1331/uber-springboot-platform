@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Drives cars around a city, so the rider app can be tried alone. The drivers accept rides and take them to the end.
 // Usage: node scripts/simulate-drivers.mjs [--drivers 5] [--center 28.6139,77.2090] [--radius 3] [--speed 60]
-//   --radius in km, --speed in km/h. Stop with Ctrl+C. Only for local development: it reads start codes from the database.
+//   --radius in km, --speed in km/h. Stop with Ctrl+C. Only for local development: it reads start and delivery codes from the database.
 import { randomBytes, randomInt } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
@@ -60,6 +60,8 @@ class SimulatedDriver extends Browser {
     }
     this.id = (await this.send('GET', '/api/v1/auth/me')).json.id;
     const profile = await until(async () => { const r = await this.send('GET', '/api/v1/drivers/me'); return r.status === 200 && r.json; }, 'the profile');
+    const chosen = await this.send('PUT', '/api/v1/drivers/me/services', { services: ['RIDE', 'POOL', 'RENTAL', 'INTERCITY', 'PARCEL'] });
+    expect(chosen.status === 200, `services: ${chosen.status} ${chosen.text}`);
     if (profile.approvalStatus === 'APPROVED') return false;
     const [brand, model, carType] = CARS[this.number % CARS.length];
     const saved = await this.send('PUT', '/api/v1/drivers/me', { name: `${this.name} Simulated`, licenseNumber: `SIM-${tag}-${this.number}`,
@@ -117,7 +119,7 @@ class SimulatedDriver extends Browser {
     this.seen = offers.length;
     if (this.ride || this.socket.got('ride-status').at(-1)?.status === 'DRIVER_ASSIGNED') {
       const ride = (await this.call('GET', '/api/v1/booking/current')).json ?? null;
-      if (ride?.bookingId !== this.ride?.bookingId) this.path = [];
+      if (ride?.bookingId !== this.ride?.bookingId) this.path = []; // in a shared car the next stop can be for someone else
       this.ride = ride;
     }
   }
@@ -126,7 +128,13 @@ class SimulatedDriver extends Browser {
     if (this.path.length) return this.move();
     const ride = this.ride;
     if (!ride) { this.path = [near()]; return; }
-    const target = ride.bookingStatus === 'IN_RIDE' ? ride.endLocation : ride.startLocation;
+    const driving = ride.bookingStatus === 'IN_RIDE', stop = ride.stops.find(s => !s.reachedAt);
+    if (driving && ride.service === 'RENTAL' && this.tour !== ride.bookingId) { // once around, then the rider has enough
+      this.tour = ride.bookingId;
+      this.path = [near(), near()];
+      return this.move();
+    }
+    const target = driving ? (ride.service === 'RENTAL' ? this.position : stop?.location ?? ride.endLocation) : ride.startLocation;
     if (ride.bookingStatus !== 'CAB_ARRIVED' && kmBetween(this.position, target) > 0.02) {
       const route = await this.call('POST', '/api/location/map/route', { from: this.position, to: target });
       this.path = [...(route.json?.points ?? []), target];
@@ -137,7 +145,12 @@ class SimulatedDriver extends Browser {
       await sleep(TICK * 1000); // the rider gets in
       return this.step(ride, 'IN_RIDE', sql(`select start_code from booking where id = ${Number(ride.bookingId)};`, 'uber_booking').trim());
     }
-    await this.step(ride, 'COMPLETED');
+    if (stop) {
+      await sleep(TICK * 1000);
+      const r = await this.call('POST', `/api/v1/booking/${ride.bookingId}/stops/reached`);
+      return this.log(r.status === 200 ? `ride ${ride.bookingId} was at a stop` : `ride ${ride.bookingId} could not stop: ${r.json?.detail}`);
+    }
+    await this.step(ride, 'COMPLETED', ride.service === 'PARCEL' ? sql(`select delivery_code from parcel where booking_id = ${Number(ride.bookingId)};`, 'uber_booking').trim() : undefined);
     if (ride.paymentMethod === 'CASH') {
       await until(async () => (await this.call('POST', `/api/v1/payments/bookings/${ride.bookingId}/cash`)).status === 200, 'the cash payment');
       this.log('got the cash');

@@ -1,10 +1,11 @@
 // Talks to the backend like the web apps do. Used by the scripts in this folder, for local development only.
 import { execFileSync } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomInt } from 'node:crypto';
 
 export const gateway = 'http://localhost:8080';
 const origins = { rider: 'http://localhost:5173', driver: 'http://localhost:5174', admin: 'http://localhost:5175' };
 const run = Date.now(), password = `pw-${run}`;
+const digits = String(randomInt(1e8)).padStart(8, '0'); // two scripts can start in the same millisecond
 
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 export const expect = (ok, what) => { if (!ok) throw new Error(what); };
@@ -29,16 +30,16 @@ export class Browser {
   cookieHeader() { return Object.entries(this.cookies).map(([k, v]) => `${k}=${v}`).join('; '); }
   async signUp(name) {
     await this.send('GET', '/api/v1/auth/me'); // sets the CSRF cookie
-    this.email = `smoke-${name}-${run}@example.com`;
+    this.email = `smoke-${name}-${run}-${digits}@example.com`;
     const r = await this.send('POST', `/api/v1/auth/signup/${this.app === 'driver' ? 'driver' : 'rider'}`,
-      { email: this.email, password, name: `Smoke ${name}`, phoneNumber: `+91${String(run).slice(-8)}${String(Browser.next = (Browser.next ?? 10) + 1)}` });
+      { email: this.email, password, name: `Smoke ${name}`, phoneNumber: `+91${digits}${String(Browser.next = (Browser.next ?? 10) + 1)}` });
     expect(r.status === 201, `signup status ${r.status} ${r.text}`); this.id = r.json.id; return r;
   }
-  /** Asks for prices, then books with the one for an SUV. */
-  async book(trip, paymentMethod = 'ONLINE') {
-    const q = await this.send('POST', '/api/v1/booking/quotes', trip); expect(q.status === 200 && q.json.length === 5, `quotes ${q.status} ${q.text}`);
-    const quote = q.json.find(x => x.carType === 'SUV');
-    const b = await this.send('POST', '/api/v1/booking', { quoteId: quote.quoteId, paymentMethod }); b.quote = quote; return b;
+  /** Asks for prices, then books with the one for this car. */
+  async book(trip, paymentMethod = 'ONLINE', { carType = 'SUV', parcel } = {}) {
+    const q = await this.send('POST', '/api/v1/booking/quotes', trip); expect(q.status === 200, `quotes ${q.status} ${q.text}`);
+    const quote = q.json.find(x => x.carType === carType); expect(quote, `no price for ${carType}`);
+    const b = await this.send('POST', '/api/v1/booking', { quoteId: quote.quoteId, paymentMethod, parcel }); b.quote = quote; return b;
   }
   signIn(pw = this.password) { return this.send('POST', '/api/v1/auth/signin', { email: this.email, password: pw }); }
 }

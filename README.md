@@ -8,10 +8,10 @@ A ride-hailing backend built from Spring Boot microservices, with three React we
 |---|---|---|---|
 | `UberGateway` | [UberGateway-Springboot](https://github.com/vdroid1331/UberGateway-Springboot) | 8080 | The only way in: cookies, CSRF, routing |
 | `Uber-auth-service` | [Uber-auth-service](https://github.com/vdroid1331/Uber-auth-service) | 7475 | Accounts, sign-in, tokens, roles |
-| `UberProject-EntityService` | [UberProject-EntityService](https://github.com/vdroid1331/UberProject-EntityService) | 7476 | Rider and driver profiles, driver documents, saved places |
-| `UberProject-BookingService` | [UberProject-BookingService](https://github.com/vdroid1331/UberProject-BookingService) | 8001 | Fares, rides, and finding a driver for them |
-| `UberProject-PaymentService` | [UberPaymentService-SpringBoot](https://github.com/vdroid1331/UberPaymentService-SpringBoot) | 7478 | Payments (mock provider), refunds, ledger, earnings |
-| `UberProject-LocationService` | [UberProject-LocationService](https://github.com/vdroid1331/UberProject-LocationService) | 7777 | Driver positions, who is available, nearby search, routes, place search |
+| `UberProject-EntityService` | [UberProject-EntityService](https://github.com/vdroid1331/UberProject-EntityService) | 7476 | Rider and driver profiles, driver documents, saved places, trusted contacts, business accounts |
+| `UberProject-BookingService` | [UberProject-BookingService](https://github.com/vdroid1331/UberProject-BookingService) | 8001 | Fares, all kinds of rides, finding a driver, shared cars, vouchers, chat and safety |
+| `UberProject-PaymentService` | [UberPaymentService-SpringBoot](https://github.com/vdroid1331/UberPaymentService-SpringBoot) | 7478 | Payments (mock provider), refunds, ledger, earnings, invoices |
+| `UberProject-LocationService` | [UberProject-LocationService](https://github.com/vdroid1331/UberProject-LocationService) | 7777 | Driver positions, who is available, demand, airport queues, routes, place search |
 | `UberSocketServer` | [SocketServer-SpringBoot](https://github.com/vdroid1331/SocketServer-SpringBoot) | 3002 | Live updates over WebSocket |
 | `Uber-review-service` | [Uber-review-service](https://github.com/vdroid1331/Uber-review-service) | 7474 | Two-way ratings and reviews |
 | `UberAdminService` | [UberAdminService-SpringBoot](https://github.com/vdroid1331/UberAdminService-SpringBoot) | 7479 | Audit log, dashboard numbers, feature switches, service health, failed messages |
@@ -30,6 +30,7 @@ flowchart LR
   gateway --> auth[Auth] & entity[Entity] & booking[Booking] & payment[Payment] & location[Location] & socket[Socket] & review[Review] & admin[Admin] & support[Support]
   auth & entity & booking & payment & location & socket & review & admin & support <--> kafka[(Kafka)]
   booking & location --> entity
+  location --> booking
   booking --> location
   entity --> storage[(Document storage)]
   review --> booking
@@ -46,7 +47,7 @@ sequenceDiagram
   actor Drivers
   Rider->>Booking: POST /booking
   Booking->>Location: ride.requested
-  Location->>Booking: ride.candidates (nearest available drivers)
+  Location->>Booking: ride.candidates (available drivers and how soon they can be there)
   Booking->>Socket: ride.offers
   Socket->>Drivers: offer
   Drivers->>Socket: accept
@@ -56,6 +57,8 @@ sequenceDiagram
   Socket->>Rider: DRIVER_ASSIGNED
   Socket->>Drivers: assigned, or offer gone
 ```
+
+Booking asks five drivers: those who can be there soonest, where a driver who refuses many offers counts as further away. At an airport the one who came first is asked first.
 
 If nobody accepts within 15 seconds, booking asks again with a wider radius (5, 10, then 15 km). After that the ride ends as `NO_DRIVER_FOUND`.
 
@@ -71,8 +74,12 @@ If nobody accepts within 15 seconds, booking asks again with a wider radius (5, 
 | `ride.offers` | booking | booking | socket |
 | `ride.accepted`, `ride.declined` | booking | socket | booking |
 | `ride.status` | booking | booking | socket, location, admin |
+| `ride.updated` | booking | booking | socket |
+| `ride.chat` | booking | booking | socket |
+| `driver.trip` | driver | booking | location |
 | `payment.requested` | booking | booking | payment |
 | `payment.status` | booking | payment | booking, socket, admin |
+| `business.changed` | company | entity | payment |
 | `rating.changed` | person | review | entity |
 | `support.chat` | person | support | socket |
 | `admin.action` | what it is about | every service with staff actions | admin |
@@ -87,6 +94,28 @@ A message that cannot be handled goes to the same topic with `.dlt` at the end. 
 4. The payment is split between driver and platform in a double-entry ledger, and both sides can rate each other.
 
 Payments use a mock provider: no real money and no card details.
+
+### Kinds of rides
+
+| Kind | What is special |
+|---|---|
+| Ride | One car for one rider, now or up to 30 days ahead, with up to three stops. The rider can change the trip on the way, after seeing the new price |
+| Shared ride | Cheaper. A second rider joins a car that is on its way if nobody's detour gets too long |
+| Rental | A car and driver for some hours |
+| Intercity | 30 km and more |
+| Parcel | Handed over with a code that the recipient has |
+
+Drivers choose which kinds they take. Prices rise where many riders wait for few cars, up to a limit per city. Staff draw zones on a map: service areas, places without pickups, and airports with a fee and a queue.
+
+During a ride, both sides can chat and call without seeing a phone number (calls use a mock provider), and press an emergency button that every member of staff with `ride:manage` sees. The rider can send friends a link to follow the ride.
+
+Rides can be paid by a company, which gets one invoice a month.
+
+### Languages and currencies
+
+A city has one currency: rupees, dirhams (Dubai) or pounds (London). The price, payment, earnings, vouchers and invoices of a ride are in it. Amounts are never converted, and never added up with those of another currency: the ledger balances for each currency on its own. A company has one currency and pays only for rides in it.
+
+Riders and drivers can use their apps in English, Hindi or Arabic. Errors come in the language of the request (`Accept-Language`), and emails and text messages in the language of the account. The admin app is in English.
 
 ### Staff
 
@@ -122,7 +151,7 @@ To get an admin account, set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `infra/.env`.
 
 ```bash
 scripts/start-all.sh            # builds and starts everything; --docker runs the services in containers
-node scripts/smoke-test.mjs     # signup, approval, a full ride, payment, refund, ratings, support and staff actions, then every role against every endpoint
+node scripts/smoke-test.mjs     # signup, approval, every kind of ride, payments, invoices, support and staff actions, then every role against every endpoint
 scripts/stop-all.sh             # database contents are kept
 ```
 
@@ -133,7 +162,7 @@ node scripts/simulate-drivers.mjs                    # cars that drive around Ne
 node scripts/approve-driver.mjs driver@example.com   # approves a driver who added a car and documents, without the admin app
 ```
 
-`--center 12.97,77.59` moves the simulated drivers to another city. The other options are at the top of the script.
+`--center 25.20,55.27` moves the simulated drivers to another city, here Dubai. The other options are at the top of the script.
 
 | Address | What |
 |---|---|

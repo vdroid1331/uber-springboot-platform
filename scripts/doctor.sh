@@ -1,6 +1,6 @@
 #!/bin/bash
 # Checks that this machine is ready for development and says how to fix what is not.
-# --gemini also makes one free test call to the Gemini API.
+# --gemini also makes one free test call to each Gemini model that the assistant uses.
 cd "$(dirname "$0")/.." || exit 1
 bad=0
 ok()   { printf '  ok    %s\n' "$1"; }
@@ -18,7 +18,7 @@ docker info >/dev/null 2>&1 && ok "Docker is running" || fail "Docker is not run
 [ -d UberCommon ] && ok "UberCommon" || fail "UberCommon is missing" "Clone it next to the services"
 
 echo "Settings (infra/.env)"
-val() { sed -n "s/^$1=//p" infra/.env 2>/dev/null | head -1; }
+val() { sed -n "s/^$1=//p" infra/.env 2>/dev/null | head -1 | tr -d "\"'"; }
 if [ -f infra/.env ]; then
   [ -n "$(val MYSQL_ROOT_PASSWORD)" ] && ok "MYSQL_ROOT_PASSWORD" || fail "MYSQL_ROOT_PASSWORD is empty" "Set it in infra/.env"
   for k in JWT_PRIVATE_KEY SERVICE_SECRET DATA_KEY STORAGE_ACCESS_KEY STORAGE_SECRET_KEY PAYMENT_WEBHOOK_SECRET; do
@@ -27,7 +27,7 @@ if [ -f infra/.env ]; then
   a=$(val ADMIN_PASSWORD); if [ -z "$(val ADMIN_EMAIL)" ] || [ -z "$a" ]; then
     warn "ADMIN_EMAIL and ADMIN_PASSWORD are not set, so there is no admin yet" "Choose them in infra/.env, then restart auth"
   elif [ ${#a} -lt 10 ]; then fail "ADMIN_PASSWORD is too short" "Use at least 10 characters"; else ok "ADMIN_EMAIL and ADMIN_PASSWORD"; fi
-  [ -n "$(val GEMINI_API_KEY)" ] && ok "GEMINI_API_KEY" || warn "GEMINI_API_KEY is not set (needed from phase 6)" "Create a free key at https://aistudio.google.com/apikey"
+  [ -n "$(val GEMINI_API_KEY)" ] && ok "GEMINI_API_KEY" || warn "GEMINI_API_KEY is not set, so only staff answer in the support chat" "Create a free key at https://aistudio.google.com/apikey"
 else
   fail "infra/.env is missing" "scripts/create-secrets.sh"
 fi
@@ -39,18 +39,24 @@ for c in mysql redis kafka mailpit storage; do
 done
 
 echo "Services"
-socket=$(val SOCKET_PORT); for s in gateway:8080 discovery:8761 location:7777 "socket:${socket:-3002}" auth:7475 entity:7476 booking:8001 payment:7478 review:7474 admin:7479; do
+socket=$(val SOCKET_PORT); for s in gateway:8080 discovery:8761 location:7777 "socket:${socket:-3002}" auth:7475 entity:7476 booking:8001 payment:7478 review:7474 admin:7479 support:7480; do
   { nc -z localhost "${s#*:}" || docker ps --format '{{.Names}}' | grep -qx "uber-infra-${s%:*}-1"; } 2>/dev/null && ok "${s%:*} is up on ${s#*:}" || warn "${s%:*} is not running" "scripts/start-all.sh"
 done
 
 if [ "$1" = "--gemini" ]; then
   echo "Gemini"
-  key=$(val GEMINI_API_KEY)
+  key=$(val GEMINI_API_KEY); fallback=$(val GEMINI_FALLBACK_MODEL); fallback=${fallback:-gemini-helium}
   if [ -z "$key" ]; then fail "No key to test" "Set GEMINI_API_KEY in infra/.env"; else
     # The key goes in through stdin so it does not show up in the process list.
+    for model in "$(val GEMINI_MODEL)" "$fallback"; do model=${model:-gemini-3.5-flash-lite}
     code=$(printf 'header = "x-goog-api-key: %s"\n' "$key" | curl -s -m 30 -o /dev/null -w '%{http_code}' -K - -H 'Content-Type: application/json' \
-      -d '{"contents":[{"parts":[{"text":"Reply with the word ok."}]}]}' https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent)
-    [ "$code" = 200 ] && ok "Gemini answered" || fail "Gemini returned HTTP $code" "400/403: check the key. 429: free limit reached. 404: check the model name."
+      -d '{"contents":[{"parts":[{"text":"Reply with the word ok."}]}]}' "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+    case $code in
+      200) ok "$model answered";;
+      000|429|5*) warn "$model did not answer now (HTTP $code)" "Busy, or the free limit is reached. Try again later. The assistant uses the other model meanwhile.";;
+      *) fail "$model returned HTTP $code" "400 or 403: check the key. 404: check the model name.";;
+    esac
+    done
   fi
 fi
 echo; [ $bad = 0 ] && echo "Ready." || echo "Fix the items above, then run this again."; exit $bad

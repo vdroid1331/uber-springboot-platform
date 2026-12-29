@@ -246,6 +246,31 @@ services:
       mysql: {condition: service_healthy}
       kafka: {condition: service_healthy}
 
+  support:
+    <<: *service
+    build: {context: ../UberSupportService, dockerfile: ../infra/service.Dockerfile}
+    environment:
+      PORT: 7480
+      EUREKA_URL: http://discovery:8761/eureka
+      SERVICE_SECRET: ${SERVICE_SECRET:?Run scripts/create-secrets.sh}
+      AUTH_URL: http://auth:7475
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      KAFKA_SERVERS: kafka:9092
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_FALLBACK_MODEL: ${GEMINI_FALLBACK_MODEL:-gemini-helium}
+      GEMINI_CALLS_PER_MINUTE: ${GEMINI_CALLS_PER_MINUTE:-8}
+      GEMINI_CALLS_PER_DAY: ${GEMINI_CALLS_PER_DAY:-200}
+    depends_on:
+      discovery: {condition: service_started} # so it stops last, after the others unregister
+      mysql: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
 volumes:
   mysql-data:
   storage-data:

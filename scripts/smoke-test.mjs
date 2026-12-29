@@ -24,7 +24,7 @@ const point = { latitude: 10 + (run % 60000) / 1000, longitude: 20 + (run % 9000
 const trip = { startLocation: point, endLocation: { latitude: point.latitude + 0.02, longitude: point.longitude } };
 
 await check('every service is in Eureka', async () => {
-  const wanted = ['LOCATIONSERVICE', 'UBERADMINSERVICE', 'UBERAUTHSERVICE', 'UBERBOOKINGSERVICE', 'UBERENTITYSERVICE', 'UBERGATEWAY', 'UBERPAYMENTSERVICE', 'UBERREVIEWSERVICE', 'UBERSOCKETSERVER'];
+  const wanted = ['LOCATIONSERVICE', 'UBERADMINSERVICE', 'UBERAUTHSERVICE', 'UBERBOOKINGSERVICE', 'UBERENTITYSERVICE', 'UBERGATEWAY', 'UBERPAYMENTSERVICE', 'UBERREVIEWSERVICE', 'UBERSOCKETSERVER', 'UBERSUPPORTSERVICE'];
   await until(async () => {
     const r = await (await fetch(`${eureka}/eureka/apps`, { headers: { accept: 'application/json' } })).json();
     const names = [].concat(r.applications?.application ?? []).map(a => a.name);
@@ -161,6 +161,19 @@ await check('both sides rate each other, and the profiles show it', async () => 
   expect((await driver.send('POST', '/api/v1/reviews', { rating: 5, bookingId })).status === 201, 'review by the driver');
   await until(async () => (await driver.send('GET', '/api/v1/drivers/me')).json.rating === 4.5 && (await rider.send('GET', '/api/v1/riders/me')).json.rating === 5, 'the averages'); return { create: c.status, read: g.status };
 });
+let ticketId;
+await check('a message about danger reaches staff at once, and the rider sees their answer live', async () => {
+  const app = await stomp(rider), talk = '/api/v1/support/chat', says = text => rider.send('POST', `${talk}/messages`, { text }); app.subscribe('support-chat'); await sleep(500);
+  const start = Date.now(), sent = await says(`Smoke test: there was an accident on ride ${bookingId}`); expect(sent.status === 202, `${sent.status} ${sent.text}`);
+  await until(() => app.got('support-chat').some(m => m.sender === 'SYSTEM' && m.body.includes('112')), 'the emergency number'); const ms = Date.now() - start; // comes without the AI model
+  const ticket = (await support.send('GET', `/api/v1/support/staff/tickets?q=${rider.id}&sort=-createdAt`)).json.items.find(t => t.userId === rider.id); ticketId = ticket?.id;
+  expect(ticket?.urgent && ticket.status === 'OPEN' && ticket.category === 'SAFETY', JSON.stringify(ticket));
+  const act = (what, body) => support.send('POST', `/api/v1/support/staff/tickets/${ticketId}/${what}`, body), early = await act('messages', { text: 'x' }); expect(early.status === 409, `answered without taking it: ${early.status}`);
+  expect((await act('take')).json?.status === 'TAKEN' && (await act('messages', { text: 'Are you safe now?' })).status === 201, 'take and answer');
+  const seen = await until(() => app.got('support-chat').find(m => m.sender === 'STAFF'), 'the answer'); app.close(); expect(seen.body === 'Are you safe now?' && !('staffId' in seen), JSON.stringify(seen));
+  expect((await act('resolve', { note: 'Smoke test' })).json?.status === 'RESOLVED' && (await rider.send('GET', talk)).json.tickets.length === 0, 'resolve');
+  expect((await driver.send('GET', talk)).json.messages.length === 0, 'the driver sees the chat'); return { emergencyNumberAfterMs: ms };
+});
 const audited = (target, action) => until(async () => (await boss.send('GET', `/api/v1/admin/audit?target=${target}`)).json.items.find(e => e.action === action), `${action} in the audit log`);
 await check('staff give a ride to another driver, then cancel it', async () => {
   const id = (await guest.book(trip)).json.bookingId, offered = d => until(() => live[d].got('ride-offers').some(o => o.bookingId === id && o.open), 'ride offer');
@@ -195,7 +208,7 @@ await check('staff switch cash off for everyone', async () => {
 await check('the dashboard and the service list', async () => {
   const o = await until(async () => { const r = (await finance.send('GET', '/api/v1/admin/overview')).json; return r.today.completed > 0 && r.today.revenuePaise > 0 && r; }, 'numbers');
   expect(o.driversOnline >= 2 && o.days.length === 7, JSON.stringify(o)); const list = (await boss.send('GET', '/api/v1/admin/system/services')).json;
-  expect(list.length === 9 && list.every(x => x.status === 'UP'), JSON.stringify(list)); return { today: o.today };
+  expect(list.length === 10 && list.every(x => x.status === 'UP'), JSON.stringify(list)); return { today: o.today };
 });
 await check('role by endpoint matrix', async () => {
   const who = { none: nobody, rider, stranger, driver, driver2, support, ops, finance, boss };
@@ -274,6 +287,14 @@ await check('role by endpoint matrix', async () => {
     ['GET', '/api/v1/admin/system/dead-letters', null, [401, 404, 404, 404, 404, 403, 403, 403, 200]],
     ['GET', '/api/location/live', null, [401, 404, 404, 404, 404, 200, 200, 200]],
     ['GET', '/api/location/live/count', null, [401, 404, 404, 404, 404, 404, 404, 404]],
+    ['GET', '/api/v1/support/chat', null, [401, 200, 200, 200, 200, 403, 403, 403]],
+    ['GET', '/api/v1/support/articles', null, [401, 200, 200, 200, 200, 403, 403, 403]],
+    ['GET', '/api/v1/support/staff/tickets', null, [401, 403, 403, 403, 403, 200, 200, 403]],
+    ['GET', `/api/v1/support/staff/tickets/${ticketId}`, null, [401, 403, 403, 403, 403, 200, 200, 403]],
+    ['POST', `/api/v1/support/staff/tickets/${ticketId}/take`, null, [401, 403, 403, 403, 403, 409, 409, 403]],
+    ['GET', '/api/v1/support/staff/articles', null, [401, 403, 403, 403, 403, 200, 200, 403]],
+    ['PUT', '/api/v1/support/staff/articles/0', { title: 'x', body: 'x', audience: 'RIDER', published: false }, [401, 403, 403, 403, 403, 404, 404, 403]],
+    ['GET', `/internal/support/RIDER/${rider.id}/rides`, null, [401, 404, 404, 404, 404, 404, 404, 404]],
     ['GET', '/internal/flags', null, [401, 404, 404, 404, 404, 404, 404, 404]],
     ['POST', '/internal/token', {}, [401, 404, 404, 404, 404, 404, 404, 404]],
   ];
@@ -294,7 +315,7 @@ await check('changes from another site are refused', async () => {
 });
 await check('services refuse calls that skip the gateway', async () => {
   const seen = {};
-  for (const [name, port, path] of [['auth', 7475, '/api/v1/auth/me'], ['entity', 7476, '/api/v1/riders/1'], ['booking', 8001, '/api/v1/booking/1'], ['payment', 7478, '/api/v1/payments'], ['review', 7474, '/api/v1/reviews'], ['admin', 7479, '/api/v1/admin/overview'], ['location', 7777, '/api/location/drivers/me/online'], ['socket', socketPort, '/ws']]) {
+  for (const [name, port, path] of [['auth', 7475, '/api/v1/auth/me'], ['entity', 7476, '/api/v1/riders/1'], ['booking', 8001, '/api/v1/booking/1'], ['payment', 7478, '/api/v1/payments'], ['review', 7474, '/api/v1/reviews'], ['admin', 7479, '/api/v1/admin/overview'], ['support', 7480, '/api/v1/support/chat'], ['location', 7777, '/api/location/drivers/me/online'], ['socket', socketPort, '/ws']]) {
     seen[name] = await fetch(`http://localhost:${port}${path}`).then(r => r.status, () => 'unreachable');
     expect([401, 'unreachable'].includes(seen[name]), `${name}: ${seen[name]}`);
   }

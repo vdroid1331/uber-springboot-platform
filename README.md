@@ -15,6 +15,7 @@ A ride-hailing backend built from Spring Boot microservices, with three React we
 | `UberSocketServer` | [SocketServer-SpringBoot](https://github.com/vdroid1331/SocketServer-SpringBoot) | 3002 | Live updates over WebSocket |
 | `Uber-review-service` | [Uber-review-service](https://github.com/vdroid1331/Uber-review-service) | 7474 | Two-way ratings and reviews |
 | `UberAdminService` | [UberAdminService-SpringBoot](https://github.com/vdroid1331/UberAdminService-SpringBoot) | 7479 | Audit log, dashboard numbers, feature switches, service health, failed messages |
+| `UberSupportService` | not published yet | 7480 | Support chat, tickets, help articles, AI assistant |
 | `UberServiceDiscovery` | [UberServiceDiscovery](https://github.com/vdroid1331/UberServiceDiscovery) | 8761 | Eureka |
 | `UberCommon` | [UberSpringboot-Common](https://github.com/vdroid1331/UberSpringboot-Common) | | Shared events and request types, security, service clients, Kafka support |
 | `frontend` | [uber-springboot-frontend](https://github.com/vdroid1331/uber-springboot-frontend) | 5173 to 5175 | Rider, driver and admin apps |
@@ -26,13 +27,15 @@ The folder names matter: the scripts and builds expect them.
 ```mermaid
 flowchart LR
   apps[Web apps] --> gateway[Gateway]
-  gateway --> auth[Auth] & entity[Entity] & booking[Booking] & payment[Payment] & location[Location] & socket[Socket] & review[Review] & admin[Admin]
-  auth & entity & booking & payment & location & socket & review & admin <--> kafka[(Kafka)]
+  gateway --> auth[Auth] & entity[Entity] & booking[Booking] & payment[Payment] & location[Location] & socket[Socket] & review[Review] & admin[Admin] & support[Support]
+  auth & entity & booking & payment & location & socket & review & admin & support <--> kafka[(Kafka)]
   booking & location --> entity
   booking --> location
   entity --> storage[(Document storage)]
   review --> booking
   admin --> location
+  support --> booking & payment
+  support --> gemini[Gemini API]
 ```
 
 ### How a ride finds its driver
@@ -71,6 +74,7 @@ If nobody accepts within 15 seconds, booking asks again with a wider radius (5, 
 | `payment.requested` | booking | booking | payment |
 | `payment.status` | booking | payment | booking, socket, admin |
 | `rating.changed` | person | review | entity |
+| `support.chat` | person | support | socket |
 | `admin.action` | what it is about | every service with staff actions | admin |
 
 A message that cannot be handled goes to the same topic with `.dlt` at the end. Staff see it in the admin app and can send it again.
@@ -88,6 +92,12 @@ Payments use a mock provider: no real money and no card details.
 
 Staff actions are in the service that owns the data, and each has its own permission. Every one is saved together with an `admin.action` event, which ends up in an audit log that nobody can change. Refunds, role changes and exports need a new authenticator code, and phone and document numbers are masked until someone gives a reason to see them.
 
+### Support
+
+Riders and drivers chat on the help page. An AI assistant (Gemini) answers first, from the help articles and the person's own rides, and hands over to staff when it cannot help. It can ask for a refund but never approve one. Messages about danger go to staff at once, without the model. Without `GEMINI_API_KEY` in `infra/.env`, or when the free quota is used up, staff answer.
+
+On the free tier, Google may use what is sent to improve its products. Use invented data only, and switch to the paid tier before real people use it.
+
 ### Rules
 
 - Each service has its own MySQL database. Records of other services are referenced by ID only.
@@ -104,13 +114,15 @@ scripts/create-secrets.sh   # creates infra/.env with random secrets
 scripts/doctor.sh           # checks this machine and says what to fix
 ```
 
+The support assistant needs a free key from [Google AI Studio](https://aistudio.google.com/apikey) as `GEMINI_API_KEY` in `infra/.env`. `scripts/doctor.sh --gemini` tests it.
+
 To get an admin account, set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `infra/.env`. It is created when auth starts, and the first sign-in sets up an authenticator app.
 
 ## Run
 
 ```bash
 scripts/start-all.sh            # builds and starts everything; --docker runs the services in containers
-node scripts/smoke-test.mjs     # signup, approval, a full ride, payment, refund, ratings and staff actions, then every role against every endpoint
+node scripts/smoke-test.mjs     # signup, approval, a full ride, payment, refund, ratings, support and staff actions, then every role against every endpoint
 scripts/stop-all.sh             # database contents are kept
 ```
 

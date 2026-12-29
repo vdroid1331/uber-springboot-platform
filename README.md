@@ -15,7 +15,7 @@ A ride-hailing backend built from Spring Boot microservices, with three React we
 | `UberSocketServer` | [SocketServer-SpringBoot](https://github.com/vdroid1331/SocketServer-SpringBoot) | 3002 | Live updates over WebSocket |
 | `Uber-review-service` | [Uber-review-service](https://github.com/vdroid1331/Uber-review-service) | 7474 | Two-way ratings and reviews |
 | `UberAdminService` | [UberAdminService-SpringBoot](https://github.com/vdroid1331/UberAdminService-SpringBoot) | 7479 | Audit log, dashboard numbers, feature switches, service health, failed messages |
-| `UberSupportService` | not published yet | 7480 | Support chat, tickets, help articles, AI assistant |
+| `UberSupportService` | [UberSupportService-SpringBoot](https://github.com/vdroid1331/UberSupportService-SpringBoot) | 7480 | Support chat, tickets, help articles, AI assistant |
 | `UberServiceDiscovery` | [UberServiceDiscovery](https://github.com/vdroid1331/UberServiceDiscovery) | 8761 | Eureka |
 | `UberCommon` | [UberSpringboot-Common](https://github.com/vdroid1331/UberSpringboot-Common) | | Shared events and request types, security, service clients, Kafka support |
 | `frontend` | [uber-springboot-frontend](https://github.com/vdroid1331/uber-springboot-frontend) | 5173 to 5175 | Rider, driver and admin apps |
